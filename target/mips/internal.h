@@ -161,6 +161,52 @@ struct CPUMIPSTLBContext {
 };
 
 void sync_c0_status(const CPUMIPSState *env, CPUMIPSState *cpu, int tc);
+
+/*
+ * MIPS VZ module support (target/mips/tcg/system/vz.c).
+ * Only meaningful with accel=tcg and !CONFIG_USER_ONLY.
+ */
+#if !defined(CONFIG_USER_ONLY)
+/*
+ * Mask of implemented GTOffset bits.  A full 32 bits, which makes the
+ * L1 kernel's kvm_vz_should_use_htimer() succeed so the guest uses the
+ * hard guest timer (GuestCtl0.GT): guest access to CP0_Count/CP0_Compare
+ * goes straight to the guest bank, and QEMU runs a guest timer driving
+ * guest Cause.TI (vz_guest_* below).
+ */
+#define MIPS_VZ_GTOFFSET_MASK   0xffffffff
+void vz_init_cpu(MIPSCPU *cpu);
+void vz_enter_guest_mode(CPUMIPSState *env);
+void vz_exit_to_root(CPUMIPSState *env);
+bool vz_exception_exits_to_root(CPUMIPSState *env, int exception_index);
+G_NORETURN void vz_raise_ge(CPUMIPSState *env, int gexc);
+bool vz_root_irq_pending(CPUMIPSState *env);
+unsigned vz_guest_timer_ip(CPUMIPSState *env);
+uint32_t vz_guest_read_count(CPUMIPSState *env);
+void vz_guest_write_count(CPUMIPSState *env, uint32_t count);
+void vz_guest_write_compare(CPUMIPSState *env, uint32_t compare);
+int vz_stage2_translate(CPUMIPSState *env, hwaddr gpa, int *prot,
+                        hwaddr *physical, MMUAccessType access_type);
+target_ulong vz_mfgc0_read(CPUMIPSState *env, uint32_t reg, uint32_t sel);
+void vz_mtgc0_write(CPUMIPSState *env, uint32_t reg, uint32_t sel,
+                    target_ulong val);
+void vz_helper_tlbgp(CPUMIPSState *env);
+void vz_helper_tlbgr(CPUMIPSState *env);
+void vz_helper_tlbgwi(CPUMIPSState *env);
+void vz_helper_tlbgwr(CPUMIPSState *env);
+void vz_helper_tlbginv(CPUMIPSState *env);
+void vz_helper_tlbginvf(CPUMIPSState *env);
+void vz_stage2_flush_all(CPUMIPSState *env);
+static inline bool vz_guest_mode(const CPUMIPSState *env)
+{
+    return env->vz.guest_mode;
+}
+#else
+static inline bool vz_guest_mode(const CPUMIPSState *env)
+{
+    return false;
+}
+#endif
 void cpu_mips_store_status(CPUMIPSState *env, target_ulong val);
 void cpu_mips_store_cause(CPUMIPSState *env, target_ulong val);
 
@@ -353,7 +399,18 @@ static inline void compute_hflags(CPUMIPSState *env)
         env->hflags |= MIPS_HFLAG_CP0;
     }
     if (env->CP0_Status & (1 << CP0St_CU1)) {
-        env->hflags |= MIPS_HFLAG_FPU;
+#if !defined(CONFIG_USER_ONLY)
+        /*
+         * VZ: guest FPU access also requires root CU1 (the L1 kernel
+         * owns the FPU and enables it when it loads the guest FPU
+         * state); otherwise the access exits as CopUnusable.
+         */
+        if (!env->vz.guest_mode ||
+            (env->vz.root_ctx.CP0_Status & (1 << CP0St_CU1)))
+#endif
+        {
+            env->hflags |= MIPS_HFLAG_FPU;
+        }
     }
     if (env->CP0_Status & (1 << CP0St_FR)) {
         env->hflags |= MIPS_HFLAG_F64;

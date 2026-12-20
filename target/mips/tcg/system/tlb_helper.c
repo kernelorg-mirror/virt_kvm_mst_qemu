@@ -933,6 +933,45 @@ bool mips_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
         break;
     }
     if (ret == TLBRET_MATCH) {
+        if (vz_guest_mode(env)) {
+            /* VZ: compose with stage-2 (GPA -> HPA) translation. */
+            hwaddr hpa;
+            int s2ret = vz_stage2_translate(env, physical, &prot, &hpa,
+                                            access_type);
+
+            if (s2ret == TLBRET_MATCH) {
+                tlb_set_page(cs, address & TARGET_PAGE_MASK,
+                             hpa & TARGET_PAGE_MASK, prot,
+                             mmu_idx, TARGET_PAGE_SIZE);
+                return true;
+            }
+            if (probe) {
+                return false;
+            }
+            /*
+             * Stage-2 fault: exits to the root context with the GPA.
+             *
+             * Clear the "TLB miss" marker so the exception is delivered
+             * through the root general exception vector (0x180) rather
+             * than the TLB refill vector: QEMU resolves stage 2 by
+             * walking L1's gpa_mm page tables directly (no root TLB),
+             * so the L1's root-TLB refill handler must not run - the
+             * kvm exit handler's kvm_map_page path is what makes
+             * progress.  Hardware leaves the guest MMU fault registers
+             * untouched on a stage-2 exit, so the guest's BadVAddr is
+             * kept: raise_mmu_exception would otherwise clobber it with
+             * the faulting GVA, and it must survive in the guest bank.
+             */
+            target_ulong guest_badvaddr = env->CP0_BadVAddr;
+
+            env->vz.s2_gva_set = true;
+            env->vz.s2_badaddr = physical;
+            raise_mmu_exception(env, address, access_type, s2ret);
+            env->vz.guest_ctx.CP0_BadVAddr = guest_badvaddr;
+            env->error_code &= ~EXCP_TLB_NOMATCH;
+            do_raise_exception_err(env, cs->exception_index,
+                                   env->error_code, retaddr);
+        }
         tlb_set_page(cs, address & TARGET_PAGE_MASK,
                      physical & TARGET_PAGE_MASK, prot,
                      mmu_idx, TARGET_PAGE_SIZE);
@@ -1003,6 +1042,14 @@ static inline void set_badinstr_registers(CPUMIPSState *env)
     CPUState *cs = env_cpu(env);
     MemOpIdx oi;
 
+    if (env->vz.exit_badinstr_valid) {
+        /* Fetched through the guest context at VZ exit time. */
+        env->CP0_BadInstr = env->vz.exit_badinstr;
+        env->CP0_BadInstrP = env->vz.exit_badinstrp;
+        env->vz.exit_badinstr_valid = false;
+        return;
+    }
+
     if (env->insn_flags & ISA_NANOMIPS32) {
         if (env->CP0_Config3 & (1 << CP0C3_BI)) {
             uint32_t instr;
@@ -1045,6 +1092,39 @@ void mips_cpu_do_interrupt(CPUState *cs)
     target_ulong offset;
     int cause = -1;
     uint64_t last_pc = env->active_tc.PC;
+
+    /*
+     * VZ: exceptions taken in the guest context either exit to the root
+     * context (hypervisor exception conditions) or are delivered to the
+     * guest's own exception vectors (everything else; the standard code
+     * below operates on the guest context, which is what env holds).
+     */
+    if (vz_guest_mode(env) &&
+        vz_exception_exits_to_root(env, cs->exception_index)) {
+        bool s2 = env->vz.s2_gva_set;
+        target_ulong s2_badaddr = env->vz.s2_badaddr;
+
+        env->vz.s2_gva_set = false;
+        /* Fetch BadInstr through the guest context before switching. */
+        if (!(env->error_code & EXCP_INST_NOTAVAIL)) {
+            set_badinstr_registers(env);
+            env->vz.exit_badinstr = env->CP0_BadInstr;
+            env->vz.exit_badinstrp = env->CP0_BadInstrP;
+            env->vz.exit_badinstr_valid = true;
+        }
+        vz_exit_to_root(env);
+        if (s2) {
+            /*
+             * Report the stage-2 fault: root BadVAddr holds the GPA and
+             * GuestCtl0.GExcCode = GPA, like hardware with the root TLB
+             * missing the guest physical page.
+             */
+            env->CP0_BadVAddr = s2_badaddr;
+            env->CP0_GuestCtl0 =
+                (env->CP0_GuestCtl0 & ~MIPS_GCTL0_GEXC) |
+                (MIPS_GCTL0_GEXC_GPA << MIPS_GCTL0_GEXC_SHIFT);
+        }
+    }
 
     if (qemu_loglevel_mask(CPU_LOG_INT)
         && cs->exception_index != EXCP_EXT_INTERRUPT) {
@@ -1293,6 +1373,15 @@ void mips_cpu_do_interrupt(CPUState *cs)
     case EXCP_THREAD:
         cause = 25;
         goto set_EPC;
+    case EXCP_VZ_GE:
+        /*
+         * VZ hypervisor exception (EXCCODE_GE = 27; QEMU's internal
+         * EXCP_THREAD 25 is the unrelated MT thread exception).
+         * GExcCode is reported through GuestCtl0.
+         */
+        cause = 27;
+        update_badinstr = 1;
+        goto set_EPC;
     case EXCP_DSPDIS:
         cause = 26;
         goto set_EPC;
@@ -1363,6 +1452,32 @@ bool mips_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
 {
     if (interrupt_request & CPU_INTERRUPT_HARD) {
         CPUMIPSState *env = cpu_env(cs);
+
+        if (vz_guest_mode(env)) {
+            /*
+             * VZ guest context: hardware interrupts are pending in the
+             * root context; guest-internal interrupts (injected by L1
+             * through guest Cause) are delivered inside the guest.
+             */
+            if (vz_root_irq_pending(env)) {
+                cs->exception_index = EXCP_EXT_INTERRUPT;
+                env->error_code = 0;
+                vz_exit_to_root(env);
+                mips_cpu_do_interrupt(cs);
+                return true;
+            }
+            if (cpu_mips_hw_interrupts_enabled(env)) {
+                if (cpu_mips_hw_interrupts_pending(env)) {
+                    /* Raise it inside the guest */
+                    cs->exception_index = EXCP_EXT_INTERRUPT;
+                    env->error_code = 0;
+                    mips_cpu_do_interrupt(cs);
+                    return true;
+                }
+                return false;
+            }
+            return false;
+        }
 
         if (cpu_mips_hw_interrupts_enabled(env) &&
             cpu_mips_hw_interrupts_pending(env)) {

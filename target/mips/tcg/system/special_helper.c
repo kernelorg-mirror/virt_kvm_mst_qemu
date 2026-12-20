@@ -112,6 +112,16 @@ static inline void exception_return(CPUMIPSState *env)
         env->CP0_Status &= ~(1 << CP0St_EXL);
     }
     compute_hflags(env);
+    /*
+     * VZ: eret with GuestCtl0.GM set in the root context enters the
+     * guest context at the (root) EPC.  Guest-mode eret stays in the
+     * guest context (vz.guest_mode is distinct from GuestCtl0.GM, which
+     * remains set while the guest runs).
+     */
+    if (env->vz.enabled && !env->vz.guest_mode &&
+        (env->CP0_GuestCtl0 & MIPS_GCTL0_GM)) {
+        vz_enter_guest_mode(env);
+    }
     debug_post_eret(env);
 }
 

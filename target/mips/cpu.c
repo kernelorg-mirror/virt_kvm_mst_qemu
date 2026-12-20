@@ -256,6 +256,26 @@ static void mips_cpu_reset_hold(Object *obj, ResetType type)
     env->CP0_Config1 = env->cpu_model->CP0_Config1;
     env->CP0_Config2 = env->cpu_model->CP0_Config2;
     env->CP0_Config3 = env->cpu_model->CP0_Config3;
+#if !defined(CONFIG_USER_ONLY)
+    if (env->vz.enabled) {
+        /* Advertise the VZ module. */
+        env->CP0_Config3 |= 1 << CP0C3_VZ;
+        /*
+         * GuestCtl0 reset: GuestCtl1 implemented (G1), no GuestCtl0Ext
+         * (G0E), no GuestCtl2 (G2), GuestID supported (RAD=0).
+         */
+        env->CP0_GuestCtl0 = MIPS_GCTL0_G1;
+        /*
+         * Reset value advertises the implemented GTOffset width: the L1
+         * kernel's cpu-probe reads CP0_GTOffset to derive
+         * gtoffset_mask, which decides between the hard guest timer
+         * (kvm_vz_should_use_htimer) and software emulation.
+         */
+        env->CP0_GTOffset = MIPS_VZ_GTOFFSET_MASK;
+        env->vz.guest_mode = false;
+        env->vz.s2_gva_set = false;
+    }
+#endif
     env->CP0_Config4 = env->cpu_model->CP0_Config4;
     env->CP0_Config4_rw_bitmask = env->cpu_model->CP0_Config4_rw_bitmask;
     env->CP0_Config5 = env->cpu_model->CP0_Config5;
@@ -264,6 +284,27 @@ static void mips_cpu_reset_hold(Object *obj, ResetType type)
     env->CP0_Config6_rw_bitmask = env->cpu_model->CP0_Config6_rw_bitmask;
     env->CP0_Config7 = env->cpu_model->CP0_Config7;
     env->CP0_Config7_rw_bitmask = env->cpu_model->CP0_Config7_rw_bitmask;
+#if !defined(CONFIG_USER_ONLY)
+    if (env->vz.enabled) {
+        /*
+         * Initialize the guest-context Config registers to the same
+         * defaults as the root context, minus the VZ module bit: the
+         * L1 kernel saves these at boot (kvm_vz_vcpu_setup's
+         * kvm_save_gc0_config*) and L2 must not see VZ.  Other guest
+         * bank registers are zero-initialized, which matches the
+         * architectural reset state the L1 kernel expects to set up
+         * itself.  This must run after the model values land in env.
+         */
+        env->vz.guest_ctx.CP0_Config0 = env->CP0_Config0;
+        env->vz.guest_ctx.CP0_Config1 = env->CP0_Config1;
+        env->vz.guest_ctx.CP0_Config2 = env->CP0_Config2;
+        env->vz.guest_ctx.CP0_Config3 = env->CP0_Config3 & ~(1 << CP0C3_VZ);
+        env->vz.guest_ctx.CP0_Config4 = env->CP0_Config4;
+        env->vz.guest_ctx.CP0_Config5 = env->CP0_Config5;
+        env->vz.guest_ctx.CP0_Config6 = env->CP0_Config6;
+        env->vz.guest_ctx.CP0_Config7 = env->CP0_Config7;
+    }
+#endif
     env->CP0_LLAddr_rw_bitmask = env->cpu_model->CP0_LLAddr_rw_bitmask
                                  << env->cpu_model->CP0_LLAddr_shift;
     env->CP0_LLAddr_shift = env->cpu_model->CP0_LLAddr_shift;
@@ -371,6 +412,20 @@ static void mips_cpu_reset_hold(Object *obj, ResetType type)
      * no performance counters.
      */
     env->CP0_IntCtl = 0xe0000000;
+#if !defined(CONFIG_USER_ONLY)
+    if (env->vz.enabled) {
+        /*
+         * The guest context starts with the same IntCtl (IPTI etc.):
+         * the L1 kernel does not set up the guest IntCtl, and the L2
+         * kernel derives its timer IRQ (cp0_compare_irq) from
+         * IntCtl.IPTI.  A zero IPTI would route the guest timer to
+         * software interrupt 0, which the kernel's generic IRQ code
+         * dispatches to the (unpopulated, on UP) IPI domain instead of
+         * the timer handler, losing every tick.
+         */
+        env->vz.guest_ctx.CP0_IntCtl = env->CP0_IntCtl;
+    }
+#endif
     {
         int i;
 
@@ -608,6 +663,7 @@ static void mips_cpu_realizefn(DeviceState *dev, Error **errp)
 
 #if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
     mmu_init(env, env->cpu_model);
+    vz_init_cpu(cpu);
 #endif
     fpu_init(env, env->cpu_model);
     mvp_init(env);
@@ -669,6 +725,9 @@ static const struct SysemuCPUOps mips_sysemu_ops = {
 
 static const Property mips_cpu_properties[] = {
     DEFINE_PROP_BOOL("big-endian", MIPSCPU, is_big_endian, false),
+#if !defined(CONFIG_USER_ONLY)
+    DEFINE_PROP_BOOL("vz", MIPSCPU, env.vz.enabled, false),
+#endif
 };
 
 #ifdef CONFIG_TCG

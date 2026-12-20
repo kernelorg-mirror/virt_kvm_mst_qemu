@@ -250,6 +250,11 @@ target_ulong HELPER(mfc0_random)(CPUMIPSState *env)
     return (int32_t)cpu_mips_get_random(env);
 }
 
+target_ulong HELPER(mfc0_gtoffset)(CPUMIPSState *env)
+{
+    return env->CP0_GTOffset & MIPS_VZ_GTOFFSET_MASK;
+}
+
 target_ulong HELPER(mfc0_tcstatus)(CPUMIPSState *env)
 {
     return env->active_tc.CP0_TCStatus;

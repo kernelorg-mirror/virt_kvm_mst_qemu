@@ -168,6 +168,21 @@ DEF_HELPER_1(tlbinv, void, env)
 DEF_HELPER_1(tlbinvf, void, env)
 DEF_HELPER_3(ginvt, void, env, tl, i32)
 
+/* VZ module */
+DEF_HELPER_FLAGS_2(vz_mfgc0, TCG_CALL_NO_WG, tl, env, i32)
+DEF_HELPER_3(vz_mtgc0, void, env, i32, tl)
+DEF_HELPER_1(vz_gmfc0_count, tl, env)
+DEF_HELPER_2(vz_gmtc0_count, void, env, tl)
+DEF_HELPER_2(vz_gmtc0_compare, void, env, tl)
+DEF_HELPER_2(vz_trap, noreturn, env, i32)
+DEF_HELPER_1(vz_tlbgp, void, env)
+DEF_HELPER_1(vz_tlbgr, void, env)
+DEF_HELPER_1(vz_tlbgwi, void, env)
+DEF_HELPER_1(vz_tlbgwr, void, env)
+DEF_HELPER_1(vz_tlbginv, void, env)
+DEF_HELPER_1(vz_tlbginvf, void, env)
+DEF_HELPER_FLAGS_1(mfc0_gtoffset, TCG_CALL_NO_WG, tl, env)
+
 /* Special */
 DEF_HELPER_1(di, tl, env)
 DEF_HELPER_1(ei, tl, env)

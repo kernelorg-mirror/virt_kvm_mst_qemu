@@ -904,6 +904,7 @@ enum {
     OPC_MFMC0    = (0x0B << 21) | OPC_CP0,
     OPC_MTTR     = (0x0C << 21) | OPC_CP0,
     OPC_WRPGPR   = (0x0E << 21) | OPC_CP0,
+    OPC_MGC0     = (0x03 << 21) | OPC_CP0, /* VZ guest CP0 access */
     OPC_C0       = (0x10 << 21) | OPC_CP0,
     OPC_C0_1     = (0x11 << 21) | OPC_CP0,
     OPC_C0_2     = (0x12 << 21) | OPC_CP0,
@@ -946,10 +947,16 @@ enum {
     OPC_TLBINVF  = 0x04 | OPC_C0,
     OPC_TLBWR    = 0x06 | OPC_C0,
     OPC_TLBP     = 0x08 | OPC_C0,
+    OPC_TLBGR    = 0x09 | OPC_C0, /* VZ guest TLB probe */
+    OPC_TLBGWI   = 0x0A | OPC_C0, /* VZ guest TLB write indexed */
+    OPC_TLBGINV  = 0x0C | OPC_C0, /* VZ guest TLB invalidate */
+    OPC_TLBGWR   = 0x0E | OPC_C0, /* VZ guest TLB write random */
     OPC_RFE      = 0x10 | OPC_C0,
+    OPC_TLBGP    = 0x10 | OPC_C0, /* VZ guest TLB probe (same func as RFE) */
     OPC_ERET     = 0x18 | OPC_C0,
     OPC_DERET    = 0x1F | OPC_C0,
     OPC_WAIT     = 0x20 | OPC_C0,
+    OPC_HYPCALL  = 0x28 | OPC_C0, /* VZ hypercall */
 };
 
 #define MASK_CP2(op)                (MASK_OP_MAJOR(op) | (op & (0x1F << 21)))
@@ -5493,6 +5500,20 @@ static void gen_mfc0(DisasContext *ctx, TCGv arg, int reg, int sel)
             tcg_gen_ext32s_tl(arg, arg);
             register_name = "EntryHi";
             break;
+        case CP0_REG10__GUESTCTL1:
+            CP0_CHECK(ctx->vz);
+            tcg_gen_ld_tl(arg, tcg_env,
+                          offsetof(CPUMIPSState, CP0_GuestCtl1));
+            tcg_gen_ext32s_tl(arg, arg);
+            register_name = "GuestCtl1";
+            break;
+        case CP0_REG10__GUESTCTL2:
+            CP0_CHECK(ctx->vz);
+            tcg_gen_ld_tl(arg, tcg_env,
+                          offsetof(CPUMIPSState, CP0_GuestCtl2));
+            tcg_gen_ext32s_tl(arg, arg);
+            register_name = "GuestCtl2";
+            break;
         default:
             goto cp0_unimplemented;
         }
@@ -5502,6 +5523,13 @@ static void gen_mfc0(DisasContext *ctx, TCGv arg, int reg, int sel)
         case CP0_REG11__COMPARE:
             gen_mfc0_load32(arg, offsetof(CPUMIPSState, CP0_Compare));
             register_name = "Compare";
+            break;
+        case CP0_REG11__GUESTCTL0EXT:
+            CP0_CHECK(ctx->vz);
+            tcg_gen_ld_tl(arg, tcg_env,
+                          offsetof(CPUMIPSState, CP0_GuestCtl0Ext));
+            tcg_gen_ext32s_tl(arg, arg);
+            register_name = "GuestCtl0Ext";
             break;
         /* 6,7 are implementation dependent */
         default:
@@ -5528,6 +5556,18 @@ static void gen_mfc0(DisasContext *ctx, TCGv arg, int reg, int sel)
             check_insn(ctx, ISA_MIPS_R2);
             gen_mfc0_load32(arg, offsetof(CPUMIPSState, CP0_SRSMap));
             register_name = "SRSMap";
+            break;
+        case CP0_REG12__GUESTCTL0:
+            CP0_CHECK(ctx->vz);
+            tcg_gen_ld_tl(arg, tcg_env,
+                          offsetof(CPUMIPSState, CP0_GuestCtl0));
+            tcg_gen_ext32s_tl(arg, arg);
+            register_name = "GuestCtl0";
+            break;
+        case CP0_REG12__GTOFFSET:
+            CP0_CHECK(ctx->vz);
+            gen_helper_mfc0_gtoffset(arg, tcg_env);
+            register_name = "GTOffset";
             break;
         default:
             goto cp0_unimplemented;
@@ -6208,6 +6248,18 @@ static void gen_mtc0(DisasContext *ctx, TCGv arg, int reg, int sel)
             gen_helper_mtc0_entryhi(tcg_env, arg);
             register_name = "EntryHi";
             break;
+        case CP0_REG10__GUESTCTL1:
+            CP0_CHECK(ctx->vz);
+            tcg_gen_st_tl(arg, tcg_env,
+                          offsetof(CPUMIPSState, CP0_GuestCtl1));
+            register_name = "GuestCtl1";
+            break;
+        case CP0_REG10__GUESTCTL2:
+            CP0_CHECK(ctx->vz);
+            tcg_gen_st_tl(arg, tcg_env,
+                          offsetof(CPUMIPSState, CP0_GuestCtl2));
+            register_name = "GuestCtl2";
+            break;
         default:
             goto cp0_unimplemented;
         }
@@ -6217,6 +6269,12 @@ static void gen_mtc0(DisasContext *ctx, TCGv arg, int reg, int sel)
         case CP0_REG11__COMPARE:
             gen_helper_mtc0_compare(tcg_env, arg);
             register_name = "Compare";
+            break;
+        case CP0_REG11__GUESTCTL0EXT:
+            CP0_CHECK(ctx->vz);
+            tcg_gen_st_tl(arg, tcg_env,
+                          offsetof(CPUMIPSState, CP0_GuestCtl0Ext));
+            register_name = "GuestCtl0Ext";
             break;
         /* 6,7 are implementation dependent */
         default:
@@ -6253,6 +6311,22 @@ static void gen_mtc0(DisasContext *ctx, TCGv arg, int reg, int sel)
             /* Stop translation as we may have switched the execution mode */
             ctx->base.is_jmp = DISAS_STOP;
             register_name = "SRSMap";
+            break;
+        case CP0_REG12__GUESTCTL0:
+            CP0_CHECK(ctx->vz);
+            save_cpu_state(ctx, 1);
+            tcg_gen_st_tl(arg, tcg_env,
+                          offsetof(CPUMIPSState, CP0_GuestCtl0));
+            /* GuestCtl0.GM takes effect at the next eret; stop
+             * translation so the following eret is re-translated. */
+            ctx->base.is_jmp = DISAS_STOP;
+            register_name = "GuestCtl0";
+            break;
+        case CP0_REG12__GTOFFSET:
+            CP0_CHECK(ctx->vz);
+            tcg_gen_st_tl(arg, tcg_env,
+                          offsetof(CPUMIPSState, CP0_GTOffset));
+            register_name = "GTOffset";
             break;
         default:
             goto cp0_unimplemented;
@@ -6852,7 +6926,11 @@ static void gen_dmfc0(DisasContext *ctx, TCGv arg, int reg, int sel)
             register_name = "SegCtl2";
             break;
         case CP0_REG05__PWBASE:
-            check_pw(ctx);
+            /*
+             * PWBase is always accessible: QEMU's VZ emulation uses it as
+             * the stage-2 walk root even without the hardware page walker
+             * (Config3.PW unset).
+             */
             tcg_gen_ld_tl(arg, tcg_env, offsetof(CPUMIPSState, CP0_PWBase));
             register_name = "PWBase";
             break;
@@ -7566,7 +7644,7 @@ static void gen_dmtc0(DisasContext *ctx, TCGv arg, int reg, int sel)
             register_name = "SegCtl2";
             break;
         case CP0_REG05__PWBASE:
-            check_pw(ctx);
+            /* see the mfc0 case above */
             tcg_gen_st_tl(arg, tcg_env, offsetof(CPUMIPSState, CP0_PWBase));
             register_name = "PWBase";
             break;
@@ -8534,14 +8612,236 @@ die:
     gen_reserved_instruction(ctx);
 }
 
+/*
+ * VZ: CP0 accesses from the guest context that must trap to the root
+ * context as hypervisor exceptions (the L1 kernel emulates them).
+ * Returns the GuestCtl0.GExcCode, or -1 when the access executes
+ * directly against the guest bank.
+ */
+static int vz_cp0_trap_gexc(DisasContext *ctx, bool is_write, int reg, int sel)
+{
+    if (!(ctx->hflags & MIPS_HFLAG_GM)) {
+        return -1;
+    }
+    switch (reg) {
+    case 5:  /* PWBase (sel 5): root-context stage-2 walk root */
+        if (sel == 5) {
+            return MIPS_GCTL0_GEXC_GPSI;
+        }
+        break;
+    case 10: /* GuestCtl1/GuestCtl2 (sel 4/5): root context */
+        if (sel == 4 || sel == 5) {
+            return MIPS_GCTL0_GEXC_GPSI;
+        }
+        break;
+    case 11: /* GuestCtl0Ext (sel 4): root context.  Compare (sel 0) is
+     * served by gen_vz_guest_timer (hard guest timer). */
+        if (sel == 4) {
+            return MIPS_GCTL0_GEXC_GPSI;
+        }
+        break;
+    case 12:
+        if (sel == 2 || sel == 3) { /* SRSCtl/SRSMap */
+            return MIPS_GCTL0_GEXC_GPSI;
+        }
+        if (sel == 6 || sel == 7) { /* GuestCtl0/GTOffset: root context */
+            return MIPS_GCTL0_GEXC_GPSI;
+        }
+        if (is_write && (sel == 0 || sel == 1)) { /* Status/IntCtl */
+            return MIPS_GCTL0_GEXC_GSFC;
+        }
+        break;
+    case 13: /* Cause */
+        if (is_write && sel == 0) {
+            return MIPS_GCTL0_GEXC_GSFC;
+        }
+        break;
+    case 15: /* PRId/CDMMBase/CMGCRBase */
+        if (sel == 0 || sel == 2 || sel == 3) {
+            return MIPS_GCTL0_GEXC_GPSI;
+        }
+        break;
+    case 16: /* Config */
+        if (sel == 6 || sel == 7) { /* Config6/Config7 */
+            return MIPS_GCTL0_GEXC_GPSI;
+        }
+        if (is_write && sel == 5) { /* Config5 */
+            return MIPS_GCTL0_GEXC_GSFC;
+        }
+        break;
+    case 17: /* LLAddr */
+        if (sel == 0) {
+            return MIPS_GCTL0_GEXC_GPSI;
+        }
+        break;
+    case 26: /* ErrCtl */
+        if (sel == 0) {
+            return MIPS_GCTL0_GEXC_GPSI;
+        }
+        break;
+    }
+    return -1;
+}
+
+static void gen_vz_trap(DisasContext *ctx, int gexc)
+{
+    /*
+     * The trapping instruction must restart after the L1 kernel
+     * emulates it, so the exception is raised with the faulting
+     * instruction's PC, not the TB start.
+     */
+    save_cpu_state(ctx, 1);
+    gen_helper_vz_trap(tcg_env, tcg_constant_i32(gexc));
+    ctx->base.is_jmp = DISAS_NORETURN;
+}
+
+/*
+ * Guest-mode access to the hard guest timer registers
+ * (CP0_Count/CP0_Compare, GuestCtl0.GT): served directly from the guest
+ * bank by the vz_g* TCG helpers, which run QEMU's guest timer.  Reads of
+ * Count break the TB like the root-context Count read, so a guest timer
+ * interrupt raised on the read is taken immediately afterwards.
+ * Returns true if the access was handled.
+ */
+static bool gen_vz_guest_timer(DisasContext *ctx, uint32_t opc,
+                               int rt, int rd, uint32_t sel)
+{
+    if (!ctx->vz || !(ctx->hflags & MIPS_HFLAG_GM)) {
+        return false;
+    }
+    switch (rd) {
+    case 9: /* Count */
+        if (sel != 0) {
+            return false;
+        }
+        switch (opc) {
+        case OPC_MFC0:
+        case OPC_DMFC0:
+            if (rt == 0) {
+                /* Treat as NOP. */
+                return true;
+            }
+            /* Mark as an IO operation because we read the time.  */
+            translator_io_start(&ctx->base);
+            gen_helper_vz_gmfc0_count(cpu_gpr[rt], tcg_env);
+            gen_save_pc(ctx->base.pc_next + 4);
+            ctx->base.is_jmp = DISAS_EXIT;
+            return true;
+        case OPC_MTC0:
+        case OPC_DMTC0: {
+            TCGv t0 = tcg_temp_new();
+
+            gen_load_gpr(t0, rt);
+            gen_helper_vz_gmtc0_count(tcg_env, t0);
+            return true;
+        }
+        default:
+            return false;
+        }
+    case 11: /* Compare */
+        if (sel != 0) {
+            return false;
+        }
+        switch (opc) {
+        case OPC_MFC0:
+        case OPC_DMFC0:
+            if (rt == 0) {
+                /* Treat as NOP. */
+                return true;
+            }
+            gen_mfc0_load32(cpu_gpr[rt],
+                            offsetof(CPUMIPSState, vz.guest_ctx.CP0_Compare));
+            return true;
+        case OPC_MTC0:
+        case OPC_DMTC0: {
+            TCGv t0 = tcg_temp_new();
+
+            gen_load_gpr(t0, rt);
+            gen_helper_vz_gmtc0_compare(tcg_env, t0);
+            return true;
+        }
+        default:
+            return false;
+        }
+    default:
+        return false;
+    }
+}
+
+/*
+ * VZ root-context access to the guest CP0 bank: mfgc0/dmfgc0 (bits 9:8
+ * of the function field 0), mtgc0/dmtgc0 (bits 9:8 = 2).
+ */
+static void gen_vz_gc0(DisasContext *ctx, int rt, int rd, int sel)
+{
+    int func = (ctx->opcode >> 8) & 3;
+    TCGv t0;
+
+    if (!ctx->vz || (ctx->hflags & MIPS_HFLAG_GM)) {
+        /* Root context only */
+        gen_reserved_instruction(ctx);
+        return;
+    }
+    switch (func) {
+    case 0: /* mfgc0 */
+        if (rt == 0) {
+            return;
+        }
+        gen_helper_vz_mfgc0(cpu_gpr[rt], tcg_env,
+                            tcg_constant_i32(rd | (sel << 8)));
+        tcg_gen_ext32s_tl(cpu_gpr[rt], cpu_gpr[rt]);
+        break;
+    case 1: /* dmfgc0 */
+#if defined(TARGET_MIPS64)
+        if (rt == 0) {
+            return;
+        }
+        gen_helper_vz_mfgc0(cpu_gpr[rt], tcg_env,
+                            tcg_constant_i32(rd | (sel << 8)));
+        break;
+#else
+        gen_reserved_instruction(ctx);
+        return;
+#endif
+    case 2: /* mtgc0 */
+        t0 = tcg_temp_new();
+        gen_load_gpr(t0, rt);
+        tcg_gen_ext32u_tl(t0, t0);
+        gen_helper_vz_mtgc0(tcg_env, tcg_constant_i32(rd | (sel << 8)), t0);
+        /* Stop translation: the write may have queued an interrupt. */
+        ctx->base.is_jmp = DISAS_STOP;
+        break;
+    case 3: /* dmtgc0 */
+#if defined(TARGET_MIPS64)
+        t0 = tcg_temp_new();
+        gen_load_gpr(t0, rt);
+        gen_helper_vz_mtgc0(tcg_env, tcg_constant_i32(rd | (sel << 8)), t0);
+        ctx->base.is_jmp = DISAS_STOP;
+        break;
+#else
+        gen_reserved_instruction(ctx);
+        return;
+#endif
+    }
+}
+
 static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
                     int rt, int rd)
 {
     const char *opn = "ldst";
+    int gexc;
 
     check_cp0_enabled(ctx);
     switch (opc) {
     case OPC_MFC0:
+        if (gen_vz_guest_timer(ctx, opc, rt, rd, ctx->opcode & 0x7)) {
+            return;
+        }
+        gexc = vz_cp0_trap_gexc(ctx, false, rd, ctx->opcode & 0x7);
+        if (gexc >= 0) {
+            gen_vz_trap(ctx, gexc);
+            return;
+        }
         if (rt == 0) {
             /* Treat as NOP. */
             return;
@@ -8550,6 +8850,14 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
         opn = "mfc0";
         break;
     case OPC_MTC0:
+        if (gen_vz_guest_timer(ctx, opc, rt, rd, ctx->opcode & 0x7)) {
+            return;
+        }
+        gexc = vz_cp0_trap_gexc(ctx, true, rd, ctx->opcode & 0x7);
+        if (gexc >= 0) {
+            gen_vz_trap(ctx, gexc);
+            return;
+        }
         {
             TCGv t0 = tcg_temp_new();
 
@@ -8561,6 +8869,14 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
 #if defined(TARGET_MIPS64)
     case OPC_DMFC0:
         check_insn(ctx, ISA_MIPS3);
+        if (gen_vz_guest_timer(ctx, opc, rt, rd, ctx->opcode & 0x7)) {
+            return;
+        }
+        gexc = vz_cp0_trap_gexc(ctx, false, rd, ctx->opcode & 0x7);
+        if (gexc >= 0) {
+            gen_vz_trap(ctx, gexc);
+            return;
+        }
         if (rt == 0) {
             /* Treat as NOP. */
             return;
@@ -8570,6 +8886,14 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
         break;
     case OPC_DMTC0:
         check_insn(ctx, ISA_MIPS3);
+        if (gen_vz_guest_timer(ctx, opc, rt, rd, ctx->opcode & 0x7)) {
+            return;
+        }
+        gexc = vz_cp0_trap_gexc(ctx, true, rd, ctx->opcode & 0x7);
+        if (gexc >= 0) {
+            gen_vz_trap(ctx, gexc);
+            return;
+        }
         {
             TCGv t0 = tcg_temp_new();
 
@@ -8659,6 +8983,56 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
         }
         gen_helper_tlbr(tcg_env);
         break;
+    case OPC_TLBGR:
+        opn = "tlbgr";
+        if (!ctx->vz || (ctx->hflags & MIPS_HFLAG_GM) ||
+            !env->vz.guest_tlb) {
+            goto die;
+        }
+        gen_helper_vz_tlbgr(tcg_env);
+        break;
+    case OPC_TLBGWI:
+        opn = "tlbgwi";
+        if (!ctx->vz || (ctx->hflags & MIPS_HFLAG_GM) ||
+            !env->vz.guest_tlb) {
+            goto die;
+        }
+        gen_helper_vz_tlbgwi(tcg_env);
+        break;
+    case OPC_TLBGINV:
+        opn = "tlbginv";
+        if (!ctx->vz || (ctx->hflags & MIPS_HFLAG_GM) ||
+            !env->vz.guest_tlb) {
+            goto die;
+        }
+        gen_helper_vz_tlbginv(tcg_env);
+        break;
+    case OPC_TLBGWR:
+        opn = "tlbgwr";
+        if (!ctx->vz || (ctx->hflags & MIPS_HFLAG_GM) ||
+            !env->vz.guest_tlb) {
+            goto die;
+        }
+        gen_helper_vz_tlbgwr(tcg_env);
+        break;
+    case OPC_TLBGP:
+        /* Shares its function encoding with the (unsupported) RFE. */
+        if (ctx->vz && !(ctx->hflags & MIPS_HFLAG_GM) &&
+            env->vz.guest_tlb) {
+            opn = "tlbgp";
+            gen_helper_vz_tlbgp(tcg_env);
+            break;
+        }
+        goto die;
+    case OPC_HYPCALL:
+        opn = "hypcall";
+        if (ctx->hflags & MIPS_HFLAG_GM) {
+            /* Trap to the root context as a hypercall exit. */
+            gen_vz_trap(ctx, MIPS_GCTL0_GEXC_HC);
+        } else {
+            goto die;
+        }
+        break;
     case OPC_ERET: /* OPC_ERETNC */
         if ((ctx->insn_flags & ISA_MIPS_R6) &&
             (ctx->hflags & MIPS_HFLAG_BMASK)) {
@@ -8701,6 +9075,12 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
             (ctx->hflags & MIPS_HFLAG_BMASK)) {
             goto die;
         }
+        /*
+         * In guest mode the wait halts the vCPU in QEMU like on real
+         * VZ hardware (no exit to the root): the root-context
+         * interrupt exit and the guest timer interrupt delivery both
+         * set CPU_INTERRUPT_HARD, which wakes the halted vCPU.
+         */
         /* If we get an exception, we want to restart at next instruction */
         ctx->base.pc_next += 4;
         save_cpu_state(ctx, 1);
@@ -10898,6 +11278,17 @@ void gen_rdhwr(DisasContext *ctx, int rt, int rd, int sel)
         gen_store_gpr(t0, rt);
         break;
     case 2:
+#if !defined(CONFIG_USER_ONLY)
+        if (ctx->hflags & MIPS_HFLAG_GM) {
+            /* VZ: guest RDHWR CC reads the hard guest timer count. */
+            translator_io_start(&ctx->base);
+            gen_helper_vz_gmfc0_count(t0, tcg_env);
+            gen_store_gpr(t0, rt);
+            gen_save_pc(ctx->base.pc_next + 4);
+            ctx->base.is_jmp = DISAS_EXIT;
+            break;
+        }
+#endif
         translator_io_start(&ctx->base);
         gen_helper_rdhwr_cc(t0, tcg_env);
         gen_store_gpr(t0, rt);
@@ -14486,6 +14877,11 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
             gen_cp0(env, ctx, op1, rt, rd);
 #endif /* !CONFIG_USER_ONLY */
             break;
+        case OPC_MGC0:
+#ifndef CONFIG_USER_ONLY
+            gen_vz_gc0(ctx, rt, rd, ctx->opcode & 0x7);
+#endif /* !CONFIG_USER_ONLY */
+            break;
         case OPC_C0:
         case OPC_C0_1:
         case OPC_C0_2:
@@ -15161,6 +15557,11 @@ static void mips_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->mi = (env->CP0_Config5 >> CP0C5_MI) & 1;
     ctx->gi = (env->CP0_Config5 >> CP0C5_GI) & 3;
     ctx->crcp = (env->CP0_Config5 >> CP0C5_CRCP) & 1;
+#if !defined(CONFIG_USER_ONLY)
+    ctx->vz = env->vz.enabled;
+#else
+    ctx->vz = false;
+#endif
     restore_cpu_state(env, ctx);
 #ifdef CONFIG_USER_ONLY
         ctx->mem_idx = MIPS_HFLAG_UM;

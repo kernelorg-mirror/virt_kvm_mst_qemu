@@ -56,7 +56,12 @@ static void cpu_mips_timer_expire(CPUMIPSState *env)
 {
     cpu_mips_timer_update(env);
     if (env->insn_flags & ISA_MIPS_R2) {
-        env->CP0_Cause |= 1 << CP0Ca_TI;
+        /* VZ: the timer interrupt belongs to the root context. */
+        if (vz_guest_mode(env)) {
+            env->vz.root_ctx.CP0_Cause |= 1 << CP0Ca_TI;
+        } else {
+            env->CP0_Cause |= 1 << CP0Ca_TI;
+        }
     }
     qemu_irq_raise(env->irq[(env->CP0_IntCtl >> CP0IntCtl_IPTI) & 0x7]);
 }

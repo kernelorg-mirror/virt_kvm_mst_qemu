@@ -24,6 +24,7 @@
 #include "qemu/main-loop.h"
 #include "hw/core/irq.h"
 #include "target/mips/cpu.h"
+#include "target/mips/internal.h"
 
 static void cpu_mips_irq_request(void *opaque, int irq, int level)
 {
@@ -37,13 +38,25 @@ static void cpu_mips_irq_request(void *opaque, int irq, int level)
 
     BQL_LOCK_GUARD();
 
-    if (level) {
+    /*
+     * VZ: hardware interrupt lines target the root context.  While the
+     * CPU is executing in the guest context the root Cause.IP bits live
+     * in the VZ root shadow bank.
+     */
+    if (vz_guest_mode(env)) {
+        if (level) {
+            env->vz.root_ctx.CP0_Cause |= 1 << (irq + CP0Ca_IP);
+        } else {
+            env->vz.root_ctx.CP0_Cause &= ~(1 << (irq + CP0Ca_IP));
+        }
+    } else if (level) {
         env->CP0_Cause |= 1 << (irq + CP0Ca_IP);
     } else {
         env->CP0_Cause &= ~(1 << (irq + CP0Ca_IP));
     }
 
-    if (env->CP0_Cause & CP0Ca_IP_mask) {
+    if (vz_guest_mode(env) ? (env->vz.root_ctx.CP0_Cause & CP0Ca_IP_mask)
+                           : (env->CP0_Cause & CP0Ca_IP_mask)) {
         cpu_interrupt(cs, CPU_INTERRUPT_HARD);
     } else {
         cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);

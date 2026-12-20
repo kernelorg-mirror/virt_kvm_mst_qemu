@@ -337,6 +337,48 @@ typedef struct mips_def_t mips_def_t;
 #define CP0_REG08__BADINSTR        1
 #define CP0_REG08__BADINSTRP       2
 #define CP0_REG08__BADINSTRX       3
+/*
+ * MIPS Virtualization (VZ) module - root context control registers.
+ * Register/sel numbers per the VZ specification; see also
+ * CP0_REG10__GUESTCTL1/2/3, CP0_REG11__GUESTCTL0EXT, CP0_REG12__GUESTCTL0
+ * and CP0_REG12__GTOFFSET above.
+ */
+/* GuestCtl0 fields (CP0 register 12, select 6) */
+#define MIPS_GCTL0_GM       (1ULL << 31) /* Guest mode */
+#define MIPS_GCTL0_RI       (1ULL << 30) /* Redirect instruction execute exceptions */
+#define MIPS_GCTL0_MC       (1ULL << 29) /* Mode change - trace guest mode changes */
+#define MIPS_GCTL0_CP0      (1ULL << 28) /* Access CP0 from guest mode */
+#define MIPS_GCTL0_AT_SHIFT 26
+#define MIPS_GCTL0_AT       (0x3ULL << MIPS_GCTL0_AT_SHIFT)
+# define MIPS_GCTL0_AT_ROOT   1 /* Guest MMU under root control */
+# define MIPS_GCTL0_AT_GUEST  3 /* Guest MMU under guest control */
+#define MIPS_GCTL0_GT       (1ULL << 25) /* Guest timer */
+#define MIPS_GCTL0_CG       (1ULL << 24) /* Guest cache ops on hit */
+#define MIPS_GCTL0_CF       (1ULL << 23) /* Guest Config registers */
+#define MIPS_GCTL0_G1       (1ULL << 22) /* GuestCtl1 present */
+#define MIPS_GCTL0_G0E      (1ULL << 19) /* GuestCtl0Ext present */
+#define MIPS_GCTL0_PT       (1ULL << 18) /* Protect TLB entries */
+#define MIPS_GCTL0_RAD      (1ULL << 9)  /* Root ASID dealias */
+#define MIPS_GCTL0_DRG      (1ULL << 8)  /* Direct root to guest */
+#define MIPS_GCTL0_G2       (1ULL << 7)  /* GuestCtl2 present */
+#define MIPS_GCTL0_GEXC_SHIFT 2
+#define MIPS_GCTL0_GEXC     (0x1fULL << MIPS_GCTL0_GEXC_SHIFT)
+# define MIPS_GCTL0_GEXC_GPSI  0  /* Guest privileged sensitive instruction */
+# define MIPS_GCTL0_GEXC_GSFC  1  /* Guest software field change */
+# define MIPS_GCTL0_GEXC_HC    2  /* Hypercall */
+# define MIPS_GCTL0_GEXC_GRR   3  /* Guest reserved instruction redirect */
+# define MIPS_GCTL0_GEXC_GVA   8  /* Guest virtual address available */
+# define MIPS_GCTL0_GEXC_GHFC  9  /* Guest hardware field change */
+# define MIPS_GCTL0_GEXC_GPA   10 /* Guest physical address available */
+
+/* GuestCtl1 fields (CP0 register 10, select 4) */
+#define MIPS_GCTL1_RID_SHIFT 16
+#define MIPS_GCTL1_RID_WIDTH 8
+#define MIPS_GCTL1_RID       (0xffULL << MIPS_GCTL1_RID_SHIFT)
+#define MIPS_GCTL1_ID_SHIFT  0
+#define MIPS_GCTL1_ID_WIDTH  8
+#define MIPS_GCTL1_ID        (0xffULL << MIPS_GCTL1_ID_SHIFT)
+
 /* CP0 Register 09 */
 #define CP0_REG09__COUNT           0
 #define CP0_REG09__SAARI           6
@@ -565,6 +607,116 @@ typedef struct MIPSOcteonCryptoState {
     QTree *llm36;
     QTree *llm64;
 } MIPSOcteonCryptoState;
+
+/*
+ * MIPS Virtualization (VZ) module support.
+ *
+ * QEMU implements VZ by swapping the guest-context subset of CPUMIPSState
+ * with a saved copy whenever the CPU switches between root and guest
+ * context (a "software world switch").  While guest_mode is set, env holds
+ * the GUEST context registers (and env->tlb points at the guest TLB); the
+ * root context registers live in root_ctx.  The persistent guest bank is
+ * guest_ctx: it is copied into env on guest entry and back out on guest
+ * exit.  Root-context access to the guest bank (mfgc0/mtgc0/tlbg*) and the
+ * swap itself operate on these shadow copies.
+ *
+ * Registers listed in MIPS_VZ_CP0_SWAPPED are guest-context state that is
+ * swapped between env and the shadow banks; everything else (including
+ * CP0_GuestCtl* and CP0_GTOffset above) is root-context state.
+ */
+#define MIPS_VZ_CP0_SWAPPED(X)           \
+    X(CP0_Index,      int32_t)           \
+    X(CP0_EntryLo0,   uint64_t)          \
+    X(CP0_EntryLo1,   uint64_t)          \
+    X(CP0_Context,    target_ulong)      \
+    X(CP0_PageMask,   int32_t)           \
+    X(CP0_PageGrain,  int32_t)           \
+    X(CP0_Wired,      int32_t)           \
+    X(CP0_HWREna,     int32_t)           \
+    X(CP0_BadVAddr,   target_ulong)      \
+    X(CP0_BadInstr,   uint32_t)          \
+    X(CP0_BadInstrP,  uint32_t)          \
+    X(CP0_EntryHi,    target_ulong)      \
+    X(CP0_Status,     int32_t)           \
+    X(CP0_IntCtl,     int32_t)           \
+    X(CP0_SRSCtl,     int32_t)           \
+    X(CP0_SRSMap,     int32_t)           \
+    X(CP0_Cause,      int32_t)           \
+    X(CP0_EPC,        target_ulong)      \
+    X(CP0_PRid,       int32_t)           \
+    X(CP0_EBase,      target_ulong)      \
+    X(CP0_Config0,    int32_t)           \
+    X(CP0_Config1,    int32_t)           \
+    X(CP0_Config2,    int32_t)           \
+    X(CP0_Config3,    int32_t)           \
+    X(CP0_Config4,    int32_t)           \
+    X(CP0_Config5,    int32_t)           \
+    X(CP0_Config6,    int32_t)           \
+    X(CP0_Config7,    int32_t)           \
+    X(CP0_LLAddr,     uint64_t)          \
+    X(CP0_XContext,   target_ulong)      \
+    X(CP0_ErrorEPC,   target_ulong)
+
+typedef struct MIPSVZShadow {
+#define MIPSVZ_SHADOW_FIELD(f, t)  t f;
+    MIPS_VZ_CP0_SWAPPED(MIPSVZ_SHADOW_FIELD)
+#undef MIPSVZ_SHADOW_FIELD
+    target_ulong CP0_KScratch[MIPS_KSCRATCH_NUM];
+    /* UserLocal (CP0 4 sel 2) lives in active_tc; swapped specially. */
+    target_ulong CP0_UserLocal;
+    /*
+     * Guest timer registers (hard guest timer, GuestCtl0.GT).  These are
+     * NOT swapped into env: QEMU's CP0 timer machinery always runs on the
+     * root context so the L1 guest's own timer keeps firing while the L2
+     * guest executes.  The guest bank copies live here; guest-mode access
+     * is served by the vz_guest_* helpers (vz.c), which run a separate
+     * QEMU-side timer driving guest Cause.TI.
+     */
+    int32_t CP0_Count;
+    int32_t CP0_Compare;
+} MIPSVZShadow;
+
+typedef struct MIPSVZContext {
+    /* VZ module implemented on this CPU */
+    bool enabled;
+    /* Currently executing in guest context */
+    bool guest_mode;
+    /* Persistent guest-context register bank (accessed by mfgc0/mtgc0) */
+    MIPSVZShadow guest_ctx;
+    /* Root-context registers saved while executing in guest context */
+    MIPSVZShadow root_ctx;
+    /* Root hflags saved while executing in guest context */
+    uint32_t root_hflags;
+    /* Guest TLB.  While guest_mode is set env->tlb points at this. */
+    CPUMIPSTLBContext *guest_tlb;
+    /* Root TLB, saved while executing in guest context */
+    CPUMIPSTLBContext *root_tlb;
+    /*
+     * Stage-2 translation state:
+     * s2_gva_set: a stage-2 fault is being reported for the GPA in
+     * s2_badaddr (raised from the two-stage translation path); the
+     * exception must exit to the root context instead of the guest.
+     */
+    bool s2_gva_set;
+    target_ulong s2_badaddr;
+    /*
+     * BadInstr/BadInstrP for the exit being delivered, fetched through
+     * the guest context before switching to root (root-side re-fetch
+     * would translate the guest VA through the root MMU and fail).
+     */
+    bool exit_badinstr_valid;
+    uint32_t exit_badinstr;
+    uint32_t exit_badinstrp;
+    /*
+     * Hard guest timer: QEMU-side timer that raises the guest timer
+     * interrupt (guest Cause.TI) when the guest Count reaches the guest
+     * Compare.  CP0_Count above is the count base at guest_count_resume_ns
+     * (virtual clock); the live count advances in both root and guest
+     * context, like hardware with a full-width GTOffset.
+     */
+    QEMUTimer *guest_timer;
+    int64_t guest_count_resume_ns;
+} MIPSVZContext;
 
 typedef struct CPUArchState {
     TCState active_tc;
@@ -1110,6 +1262,15 @@ typedef struct CPUArchState {
     int32_t CP0_DESAVE;
     target_ulong CP0_KScratch[MIPS_KSCRATCH_NUM];
 /*
+ * MIPS Virtualization (VZ) module - root context control registers.
+ * These are never swapped with the guest context.
+ */
+    target_ulong CP0_GuestCtl0;      /* CP0 12 sel 6 */
+    target_ulong CP0_GuestCtl0Ext;   /* CP0 11 sel 4 */
+    target_ulong CP0_GuestCtl1;      /* CP0 10 sel 4 */
+    target_ulong CP0_GuestCtl2;      /* CP0 10 sel 5 */
+    target_ulong CP0_GTOffset;       /* CP0 12 sel 7 */
+/*
  * Loongson CSR CPUCFG registers
  */
     uint32_t lcsr_cpucfg1;
@@ -1146,7 +1307,7 @@ typedef struct CPUArchState {
 #define EXCP_INST_NOTAVAIL 0x2 /* No valid instruction word for BadInstr */
     uint32_t hflags;    /* CPU State */
     /* TMASK defines different execution modes */
-#define MIPS_HFLAG_TMASK  0x3F5807FF
+#define MIPS_HFLAG_TMASK  0xBF5807FF /* includes MIPS_HFLAG_GM */
 #define MIPS_HFLAG_MODE   0x00007 /* execution modes                    */
     /*
      * The KSU flags must be the lowest bits in hflags. The flag order
@@ -1204,6 +1365,7 @@ typedef struct CPUArchState {
 #define MIPS_HFLAG_ELPA  0x4000000
 #define MIPS_HFLAG_ITC_CACHE  0x8000000 /* CACHE instr. operates on ITC tag */
 #define MIPS_HFLAG_ERL   0x10000000 /* error level flag */
+#define MIPS_HFLAG_GM    0x80000000 /* executing in VZ guest context */
 #define MIPS_HFLAG_TB_MASK (MIPS_HFLAG_TMASK | MIPS_HFLAG_BMASK | \
                             MIPS_HFLAG_HWRENA_ULR)
 
@@ -1223,6 +1385,7 @@ typedef struct CPUArchState {
     /* Fields from here on are preserved across CPU reset. */
 #if !defined(CONFIG_USER_ONLY)
     CPUMIPSTLBContext *tlb;
+    MIPSVZContext vz;
     qemu_irq irq[8];
     MemoryRegion *itc_tag; /* ITC Configuration Tags */
 
@@ -1347,6 +1510,11 @@ enum {
     EXCP_TLBXI,
     EXCP_TLBRI,
     EXCP_SEMIHOST,
+    /*
+     * VZ hypervisor exception (EXCCODE_GE, cause 25).  The GExcCode is
+     * reported through the GuestCtl0.GExcCode field, as on hardware.
+     */
+    EXCP_VZ_GE,
 };
 
 const char *mips_exception_name(int excp);
