@@ -72,6 +72,10 @@ target_ulong HELPER(csrrd_cpuid)(CPULoongArchState *env)
 
 target_ulong HELPER(csrrd_tval)(CPULoongArchState *env)
 {
+    if (cpu_in_guest_mode(env)) {
+        /* See csrwr_tcfg: report the guest-bank virtual timer. */
+        return cpu_loongarch_guest_timer_ticks(env);
+    }
     return cpu_loongarch_get_timer_ticks(env_timer(env));
 }
 
@@ -126,7 +130,8 @@ target_ulong HELPER(csrwr_asid)(CPULoongArchState *env, target_ulong val)
     /* Only ASID filed of CSR_ASID can be written */
     sys->CSR_ASID = deposit64(sys->CSR_ASID, 0, 10, val);
     if (old_v != sys->CSR_ASID) {
-        tlb_flush(env_cpu(env));
+        loongarch_tcache_flush(env);
+        tlb_flush_by_mmuidx(env_cpu(env), loongarch_mmu_idxmap_for_mode(env));
     }
     return old_v;
 }
@@ -137,6 +142,20 @@ target_ulong HELPER(csrwr_tcfg)(CPULoongArchState *env, target_ulong val)
     CPUSysState *sys = container_of(timer, CPUSysState, timer_state);
     int64_t old_v = sys->CSR_TCFG;
 
+    if (cpu_in_guest_mode(env)) {
+        /*
+         * LVZ: emulate the guest's constant timer.  The L1's KVM
+         * treats a nested-guest TCFG write as a hardware-flag csr
+         * and drops it, so the root timer must not be armed; arm the
+         * guest-bank virtual timer instead so the nested guest
+         * receives its tick while it runs.
+         */
+        int64_t old_gcfg = gtimer_sys(env)->CSR_TCFG;
+
+        gtimer_sys(env)->CSR_TCFG = val;
+        cpu_loongarch_guest_timer_set_config(env);
+        return old_gcfg;
+    }
     cpu_loongarch_set_timer_config(timer, val);
 
     return old_v;
@@ -147,6 +166,13 @@ target_ulong HELPER(csrwr_ticlr)(CPULoongArchState *env, target_ulong val)
     CPUTimerState *timer = env_timer(env);
     int64_t old_v = 0;
 
+    if (cpu_in_guest_mode(env)) {
+        /* See csrwr_tcfg: clear the guest-bank timer interrupt. */
+        if (val & 0x1) {
+            cpu_loongarch_guest_timer_clear_int(env);
+        }
+        return old_v;
+    }
     if (val & 0x1) {
         bql_lock();
         loongarch_cpu_set_irq(LOONGARCH_CPU(timer->cs), timer->irq, 0);

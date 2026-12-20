@@ -62,9 +62,15 @@ void loongarch_cpu_update_irq(LoongArchCPU *cpu)
 {
     CPULoongArchState *env = &cpu->env;
     CPUState *cs = CPU(cpu);
-    CPUSysState *sys = env_sys(env);
 
-    if (FIELD_EX64(sys->CSR_ESTAT, CSR_ESTAT, IS)) {
+    /*
+     * Decide on the full pending set, not just the root ESTAT: with
+     * LVZ the CPU may be running in guest mode, where the L1-injected
+     * interrupts (guest ESTAT bits, GINTC VIP) can pend independently
+     * of the root lines.  Clearing the request on a root-line edge
+     * dropped guest-internal pendings and lost their wakeups.
+     */
+    if (cpu_loongarch_hw_interrupts_pending(env)) {
         cpu_interrupt(cs, CPU_INTERRUPT_HARD);
     } else {
         cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
@@ -75,7 +81,7 @@ static void loongarch_cpu_self_set_irq(CPUState *cs, run_on_cpu_data data)
 {
     LoongArchCPU *cpu = LOONGARCH_CPU(cs);
     CPULoongArchState *env = cpu_env(cs);
-    CPUSysState *sys = env_sys(env);
+    CPUSysState *sys = &env->sys_states[VM_LEVEL0];
     int irq, level;
 
     irq = data.host_int & ~BIT(31);
@@ -112,6 +118,31 @@ bool cpu_loongarch_hw_interrupts_pending(CPULoongArchState *env)
 
     pending = FIELD_EX64(sys->CSR_ESTAT, CSR_ESTAT, IS);
     status  = FIELD_EX64(sys->CSR_ECFG, CSR_ECFG, LIE);
+
+    if (cpu_in_guest_mode(env)) {
+        /*
+         * LVZ: root (host) interrupts always exit to L1, even while
+         * the guest has interrupts disabled.
+         */
+        CPUSysState *root = &env->sys_states[VM_LEVEL0];
+        uint32_t rpend = FIELD_EX64(root->CSR_ESTAT, CSR_ESTAT, IS);
+        uint32_t rstat = FIELD_EX64(root->CSR_ECFG, CSR_ECFG, LIE);
+
+        if (rpend & rstat) {
+            return true;
+        }
+        /*
+         * External interrupts are raised through the guest GINTC
+         * VIP field: VIP bit N reads as ESTAT IS bit N + 2.  In
+         * hardware the fan-out is combinational at the interrupt
+         * boundary, so the L1's KVM may rewrite the guest ESTAT
+         * from its own software copy without dropping an injected
+         * interrupt - only clearing VIP (the guest's interrupt
+         * ack) drops it.  Fan VIP in here rather than relying on
+         * the copy kept in ESTAT.
+         */
+        pending |= FIELD_EX64(sys->CSR_GINTC, CSR_GINTC, VIP) << 2;
+    }
 
     return (pending & status) != 0;
 }
@@ -270,6 +301,28 @@ static void loongarch_set_ptw(Object *obj, bool value, Error **errp)
     cpu->env.cpucfg[2] = FIELD_DP32(cpu->env.cpucfg[2], CPUCFG2, HPTW, value);
 }
 
+static bool loongarch_get_lvz(Object *obj, Error **errp)
+{
+    return cpu_has_lvz(&LOONGARCH_CPU(obj)->env);
+}
+
+static void loongarch_set_lvz(Object *obj, bool value, Error **errp)
+{
+    LoongArchCPU *cpu = LOONGARCH_CPU(obj);
+
+    if (kvm_enabled()) {
+        /* kvm feature detection in function kvm_arch_init_vcpu */
+        return;
+    }
+
+    cpu->env.cpucfg[2] = FIELD_DP32(cpu->env.cpucfg[2], CPUCFG2, LVZ, value);
+    if (value) {
+        /* LVZ version 1: guest CSR bank, gcsr ops, hvcl */
+        cpu->env.cpucfg[2] = FIELD_DP32(cpu->env.cpucfg[2], CPUCFG2,
+                                         LVZ_VER, 1);
+    }
+}
+
 static void loongarch_cpu_post_init(Object *obj)
 {
     LoongArchCPU *cpu = LOONGARCH_CPU(obj);
@@ -286,6 +339,8 @@ static void loongarch_cpu_post_init(Object *obj)
                              loongarch_set_msgint);
     object_property_add_bool(obj, "ptw", loongarch_get_ptw,
                              loongarch_set_ptw);
+    object_property_add_bool(obj, "lvz", loongarch_get_lvz,
+                             loongarch_set_lvz);
     /* lbt is enabled only in kvm mode, not supported in tcg mode */
 
     if (kvm_enabled()) {
@@ -418,6 +473,26 @@ static void loongarch_la464_initfn(Object *obj)
     sys->CSR_PRCFG3 = FIELD_DP64(sys->CSR_PRCFG3, CSR_PRCFG3, MTLB_ENTRY, 63);
     sys->CSR_PRCFG3 = FIELD_DP64(sys->CSR_PRCFG3, CSR_PRCFG3, STLB_WAYS, 7);
     sys->CSR_PRCFG3 = FIELD_DP64(sys->CSR_PRCFG3, CSR_PRCFG3, STLB_SETS, 8);
+
+#ifdef CONFIG_USER_ONLY
+    (void)sys;
+#else
+    /*
+     * The LVZ guest bank resets to the same architectural register
+     * values: L1's KVM does not program PRCFG1-3, ASID or the STLB
+     * geometry for the guest, it expects the reset state, and the
+     * guest kernel derives its huge-page support and TLB layout
+     * from them.
+     */
+    {
+        CPUSysState *guest = &env->sys_states[VM_LEVEL1];
+
+        guest->CSR_ASID = sys->CSR_ASID;
+        guest->CSR_PRCFG1 = sys->CSR_PRCFG1;
+        guest->CSR_PRCFG2 = sys->CSR_PRCFG2;
+        guest->CSR_PRCFG3 = sys->CSR_PRCFG3;
+    }
+#endif
 
     cpu->msgint = ON_OFF_AUTO_OFF;
     cpu->ptw = ON_OFF_AUTO_OFF;
@@ -663,6 +738,21 @@ static void loongarch_cpu_reset_hold(Object *obj, ResetType type)
     tlb_ps = ctz32(sys->CSR_PRCFG2);
     sys->CSR_STLBPS = FIELD_DP64(sys->CSR_STLBPS, CSR_STLBPS, PS, tlb_ps);
     sys->CSR_PWCL = FIELD_DP64(sys->CSR_PWCL, CSR_PWCL, PTBASE, tlb_ps);
+#ifndef CONFIG_USER_ONLY
+    {
+        /* LVZ: the guest bank resets the same way (see init_csr). */
+        CPUSysState *guest = &env->sys_states[VM_LEVEL1];
+
+        if (guest->CSR_PRCFG2 == 0) {
+            guest->CSR_PRCFG2 = sys->CSR_PRCFG2;
+        }
+        guest->CSR_CRMD = FIELD_DP64(guest->CSR_CRMD, CSR_CRMD, DA, 1);
+        guest->CSR_STLBPS = FIELD_DP64(guest->CSR_STLBPS, CSR_STLBPS,
+                                       PS, tlb_ps);
+        guest->CSR_PWCL = FIELD_DP64(guest->CSR_PWCL, CSR_PWCL,
+                                     PTBASE, tlb_ps);
+    }
+#endif
 
 #ifndef CONFIG_USER_ONLY
     env->pc = 0x1c000000;
@@ -740,6 +830,11 @@ static void loongarch_cpu_init(Object *obj)
     timer->cs  = CPU(obj);
     timer_init_ns(&timer->timer, QEMU_CLOCK_VIRTUAL,
                   &cpu_loongarch_timer_cb, timer);
+    timer = &env->guest_timer;
+    timer->irq = IRQ_TIMER;
+    timer->cs  = CPU(obj);
+    timer_init_ns(&timer->timer, QEMU_CLOCK_VIRTUAL,
+                  &cpu_loongarch_guest_timer_cb, timer);
 #endif
 #endif
 }
@@ -863,6 +958,9 @@ static const struct {
     {EXCCODE_BCE, "Bound Check Exception"},
     {EXCCODE_SXD, "128 bit vector instructions Disable exception"},
     {EXCCODE_ASXD, "256 bit vector instructions Disable exception"},
+    {EXCCODE_GSPR, "Guest privileged error"},
+    {EXCCODE_HVC, "Hypercall"},
+    {EXCCODE_GCM, "Guest CSR modified"},
     {EXCP_HLT, "EXCP_HLT"},
 };
 

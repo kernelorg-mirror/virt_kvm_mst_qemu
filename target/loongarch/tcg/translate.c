@@ -126,8 +126,12 @@ static void loongarch_tr_init_disas_context(DisasContextBase *dcbase,
     ctx->plv = ctx->base.tb->flags & HW_FLAGS_PLV_MASK;
     if (ctx->base.tb->flags & HW_FLAGS_CRMD_PG) {
         ctx->mem_idx = ctx->plv;
+        if (ctx->base.tb->flags & HW_FLAGS_GUEST) {
+            ctx->mem_idx += MMU_GUEST_IDX_BASE;
+        }
     } else {
-        ctx->mem_idx = MMU_DA_IDX;
+        ctx->mem_idx = (ctx->base.tb->flags & HW_FLAGS_GUEST) ?
+                        MMU_GUEST_DA_IDX : MMU_DA_IDX;
     }
 
     /* Bound the number of insns to execute to those left on the page.  */

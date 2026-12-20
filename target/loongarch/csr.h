@@ -20,6 +20,7 @@ enum {
     CSRFL_IO       = (1 << 2),
     CSRFL_UNUSED   = (1 << 3),
     CSRFL_BASIC    = (1 << 4),
+    CSRFL_ROOT_ONLY = (1 << 5),  /* LVZ root CSR, no guest view */
 };
 
 typedef struct {

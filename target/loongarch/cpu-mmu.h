@@ -28,6 +28,8 @@ typedef struct MMUContext {
     int           tlb_index;
     int           mmu_index;
     uint64_t      pte_buddy[2];
+    /* LVZ: stage-2 (GPA->HPA) fault; faulting GPA is in physical. */
+    bool          stage2_fault;
 } MMUContext;
 
 static inline bool cpu_has_ptw(CPULoongArchState *env)
@@ -36,6 +38,27 @@ static inline bool cpu_has_ptw(CPULoongArchState *env)
 
     return !!FIELD_EX64(sys->CSR_PWCH, CSR_PWCH, HPTW_EN);
 }
+
+static inline bool cpu_has_lvz(CPULoongArchState *env)
+{
+    return !!FIELD_EX32(env->cpucfg[2], CPUCFG2, LVZ);
+}
+
+static inline bool cpu_in_guest_mode(CPULoongArchState *env)
+{
+    return cpu_has_lvz(env) && env->vm_level == VM_LEVEL1;
+}
+
+/*
+ * The TLB array selected by the current VM level: root translations
+ * use env->tlb, guest (stage-1, GVA->GPA) translations use env->gtlb.
+ */
+#if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
+static inline LoongArchTLB *env_tlb(CPULoongArchState *env)
+{
+    return cpu_in_guest_mode(env) ? env->gtlb : env->tlb;
+}
+#endif
 
 static inline bool pte_present(CPULoongArchState *env, uint64_t entry)
 {
@@ -99,6 +122,10 @@ TLBRet loongarch_ptw(CPULoongArchState *env, MMUContext *context,
                      int access_type, int mmu_idx, int debug);
 void get_dir_base_width(CPULoongArchState *env, uint64_t *dir_base,
                         uint64_t *dir_width, unsigned int level);
+bool loongarch_stage2_gpa_to_hpa(CPULoongArchState *env, uint64_t gpa,
+                                 hwaddr *hpa);
+TLBRet loongarch_stage2_ptw(CPULoongArchState *env, MMUContext *context,
+                            MMUAccessType access_type);
 bool loongarch_cpu_translate_for_debug(CPUState *cpu, vaddr addr,
                                        TranslateForDebugResult *result);
 uint64_t loongarch_palen_mask(CPULoongArchState *env);

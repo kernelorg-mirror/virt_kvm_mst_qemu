@@ -94,6 +94,9 @@ FIELD(FCSR0, CAUSE, 24, 5)
 #define  EXCCODE_BTD                 EXCODE(20, 0)
 #define  EXCCODE_BTE                 EXCODE(21, 0)
 #define  EXCCODE_DBP                 EXCODE(26, 0) /* Reserved subcode used for debug */
+#define  EXCCODE_GSPR                EXCODE(22, 0) /* Guest privileged error (LVZ) */
+#define  EXCCODE_HVC                 EXCODE(23, 0) /* Hypercall (LVZ) */
+#define  EXCCODE_GCM                 EXCODE(24, 0) /* Guest CSR modified (LVZ) */
 
 /* cpucfg[0] bits */
 FIELD(CPUCFG0, PRID, 0, 12)
@@ -323,7 +326,8 @@ typedef struct CPUTimerState {
 } CPUTimerState;
 
 #define VM_LEVEL0   0
-#define VM_LEVELS   1
+#define VM_LEVEL1   1    /* LVZ guest mode */
+#define VM_LEVELS   2
 
 #define CPU_VENDOR_LOONGSON   "Loongson"
 #define CPU_MODEL_3A5000      "3A5000"
@@ -387,6 +391,13 @@ typedef struct CPUSysState {
     uint64_t CSR_MSGIR;
     uint64_t CSR_MSGIE;
 
+    /* LVZ root CSRs */
+    uint64_t CSR_GTLBC;
+    uint64_t CSR_GSTAT;
+    uint64_t CSR_GCFG;
+    uint64_t CSR_GINTC;
+    uint64_t CSR_GCNTC;
+
     /* Fields up to this point are cleared by a CPU reset */
     struct {} end_reset_fields;
 
@@ -398,6 +409,20 @@ typedef struct CPUSysState {
     CPUTimerState timer_state;
 #endif
 } CPUSysState;
+
+#define LOONGARCH_TCACHE_BITS   6
+#define LOONGARCH_TCACHE_SIZE   (1 << LOONGARCH_TCACHE_BITS)
+
+typedef struct LoongArchTCacheEntry {
+    vaddr vaddr;
+    uint64_t asid;
+    hwaddr physical;
+    uint64_t pte;
+    uint32_t prot;
+    uint16_t mmu_idx;
+    uint8_t ps;
+    bool valid;
+} LoongArchTCacheEntry;
 
 typedef struct CPUArchState {
     uint64_t gpr[32];
@@ -423,6 +448,16 @@ typedef struct CPUArchState {
 
 #ifndef CONFIG_USER_ONLY
     LoongArchTLB  tlb[LOONGARCH_TLB_MAX];
+    /* LVZ: guest TLB, GVA->GPA, used while running in guest mode */
+    LoongArchTLB  gtlb[LOONGARCH_TLB_MAX];
+    /*
+     * Translation-result cache: the last page-walk results, keyed by
+     * (vaddr, asid, mmu_idx), invalidated by every TLB/ASID/stage-2
+     * invalidation.  A softmmu fill that misses re-runs the whole
+     * stage-1 (+stage-2, or HW PTW) walk; serving a repeated fill
+     * from here turns that into a hash lookup plus tlb_set_page.
+     */
+    LoongArchTCacheEntry tcache[LOONGARCH_TCACHE_SIZE];
 #endif
 #endif
 
@@ -430,6 +465,17 @@ typedef struct CPUArchState {
     struct {} end_reset_fields;
 
     CPUSysState sys_states[VM_LEVELS];
+#ifdef CONFIG_TCG
+    /*
+     * LVZ: the nested guest's constant timer.  The L1's KVM owns
+     * the real (root) timer and virtualizes the guest's, so while
+     * the guest runs this second timer counts the guest bank's
+     * TCFG/TVAL and raises the guest ESTAT timer interrupt, like
+     * the hardware timer does for the root.  Kept outside the
+     * reset-cleared fields, like the root timer_state.
+     */
+    CPUTimerState guest_timer;
+#endif
     uint32_t cpucfg[21];
     uint32_t pv_features;
     uint64_t vendor_id;
@@ -441,6 +487,18 @@ typedef struct CPUArchState {
     uint32_t mp_state;
 #endif
     int vm_level;
+    /*
+     * LVZ: set while the stage-2 (GPA->HPA) page walk reads L1's page
+     * tables; those reads are L0-physical and must not be run through
+     * stage 2 again (see loongarch_stage2_ptw()).
+     */
+    bool in_stage2_walk;
+    /*
+     * Set while a stage-2 (GPA->HPA) fault is being raised: it must
+     * exit to root even from inside the guest's TLB refill handler,
+     * without disturbing the guest's in-progress refill state.
+     */
+    bool stage2_exit;
     unsigned int irq_nr;
 } CPULoongArchState;
 
@@ -507,6 +565,17 @@ struct LoongArchCPUClass {
 #define MMU_KERNEL_IDX   MMU_PLV_KERNEL
 #define MMU_USER_IDX     MMU_PLV_USER
 #define MMU_DA_IDX       4
+/*
+ * LVZ: the guest gets its own mmu_idx values so that guest
+ * translations and root translations never alias.  This lets the
+ * softmmu keep composed (stage-1 x stage-2) entries cached across
+ * guest exits, which would otherwise be flushed on every re-entry
+ * (the root and the guest share the same virtual address layout).
+ */
+#define MMU_GUEST_IDX_BASE  5
+#define MMU_GUEST_KERNEL_IDX (MMU_GUEST_IDX_BASE + MMU_PLV_KERNEL)
+#define MMU_GUEST_USER_IDX   (MMU_GUEST_IDX_BASE + MMU_PLV_USER)
+#define MMU_GUEST_DA_IDX     9
 
 static inline CPUSysState *env_sys(CPULoongArchState *env)
 {
@@ -566,6 +635,7 @@ static inline void set_pc(CPULoongArchState *env, uint64_t value)
 #define HW_FLAGS_CRMD_PG    R_CSR_CRMD_PG_MASK   /* 0x10 */
 #define HW_FLAGS_VA32       0x20
 #define HW_FLAGS_EUEN_ASXE  0x40
+#define HW_FLAGS_GUEST      0x80
 
 #define CPU_RESOLVING_TYPE TYPE_LOONGARCH_CPU
 

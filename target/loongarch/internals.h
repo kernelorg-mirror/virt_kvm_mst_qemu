@@ -35,6 +35,14 @@ void loongarch_cpu_update_irq(LoongArchCPU *cpu);
 void loongarch_cpu_set_irq(void *opaque, int irq, int level);
 
 void cpu_loongarch_timer_cb(void *opaque);
+int loongarch_mmu_idxmap_for_mode(CPULoongArchState *env);
+void loongarch_tcache_flush(CPULoongArchState *env);
+CPUSysState *gtimer_sys(CPULoongArchState *env);
+void cpu_loongarch_guest_timer_cb(void *opaque);
+void cpu_loongarch_guest_timer_set_config(CPULoongArchState *env);
+void cpu_loongarch_guest_timer_set_tval(CPULoongArchState *env);
+uint64_t cpu_loongarch_guest_timer_ticks(CPULoongArchState *env);
+void cpu_loongarch_guest_timer_clear_int(CPULoongArchState *env);
 uint64_t cpu_loongarch_get_timer_counter(CPUTimerState *timer);
 uint64_t cpu_loongarch_get_timer_ticks(CPUTimerState *timer);
 void cpu_loongarch_set_timer_config(CPUTimerState *timer, uint64_t value);

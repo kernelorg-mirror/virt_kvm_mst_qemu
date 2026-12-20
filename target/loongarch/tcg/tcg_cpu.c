@@ -12,11 +12,14 @@
 #include "accel/tcg/cpu-ldst.h"
 #include "accel/tcg/cpu-loop.h"
 #include "accel/tcg/cpu-ops.h"
+#include "exec/cputlb.h"
+#include "system/physmem.h"
 #include "exec/translation-block.h"
 #include "exec/target_page.h"
 #include "tcg/debug-assert.h"
 #include "tcg_loongarch.h"
 #include "internals.h"
+#include "cpu-mmu.h"
 
 void G_NORETURN do_raise_exception(CPULoongArchState *env,
                                    uint32_t exception,
@@ -34,6 +37,175 @@ void G_NORETURN do_raise_exception(CPULoongArchState *env,
 }
 
 #ifndef CONFIG_USER_ONLY
+/*
+ * LVZ: an exception or interrupt taken while the CPU runs in guest
+ * mode traps to the root-mode exception entry (root CSR_EENTRY, as
+ * installed by L1's world switch) with root CSRs updated; L1's exit
+ * handler then emulates or injects it into the guest.  Guest TLB
+ * refill exceptions are the exception: they vector to the guest's own
+ * TLBRENTRY and stay in guest mode, so they are delivered normally.
+ */
+static bool lvz_deliver_to_root(CPULoongArchState *env)
+{
+    uint32_t exc = env_cpu(env)->exception_index;
+
+    if (!cpu_in_guest_mode(env)) {
+        return false;
+    }
+    switch (exc) {
+    case EXCCODE_INT: {
+        /*
+         * A guest-internal interrupt (guest ESTAT pending, injected
+         * by L1 through gcsr or KVM_INTERRUPT) vectors to the
+         * guest's own EENTRY inside guest mode; only root-pending
+         * interrupts exit to L1.
+         */
+        CPUSysState *root = &env->sys_states[VM_LEVEL0];
+        uint32_t rpend = FIELD_EX64(root->CSR_ESTAT, CSR_ESTAT, IS);
+        uint32_t rstat = FIELD_EX64(root->CSR_ECFG, CSR_ECFG, LIE);
+
+        return (rpend & rstat) != 0;
+    }
+    case EXCCODE_PIL:
+    case EXCCODE_PIS:
+    case EXCCODE_PIF:
+    case EXCCODE_PME:
+    case EXCCODE_PNR:
+    case EXCCODE_PNX:
+        /*
+         * TLB exceptions belong to the guest: the refill exception
+         * is delivered to the guest's refill handler (ISTLBR set
+         * by raise_mmu_exception), and a page fault after a failed
+         * refill is the guest kernel's own exception.  Only stage-2
+         * (GPA->HPA) faults exit to root, so L1 can map the GPA and
+         * the guest retries; this holds even from inside the
+         * guest's refill handler (env->stage2_exit, see
+         * raise_mmu_exception).
+         */
+        return env->stage2_exit;
+    case EXCCODE_GSPR:
+    case EXCCODE_HVC:
+    case EXCCODE_GCM:
+        /* Emulated by L1 (cpucfg, IOCSR, hypercalls, CSR change). */
+        return true;
+    default:
+        /*
+         * L1 arms no GCFG trap bits, so every other guest exception
+         * (syscall, break, INE, ADE, FPE, ...) is the guest's own:
+         * deliver it to the guest's EENTRY handler in guest mode,
+         * exactly like hardware.
+         */
+        return false;
+    }
+}
+
+static void loongarch_cpu_do_interrupt_root(CPUState *cs)
+{
+    CPULoongArchState *env = cpu_env(cs);
+    CPUSysState *root = &env->sys_states[VM_LEVEL0];
+    CPUSysState *guest = &env->sys_states[VM_LEVEL1];
+    uint32_t vec_size = FIELD_EX64(root->CSR_ECFG, CSR_ECFG, VS);
+
+    env->stage2_exit = false;
+
+    qemu_log_mask(CPU_LOG_INT,
+                  "%s: guest exit: pc " TARGET_FMT_lx
+                  " exception %d (%s) BADV " TARGET_FMT_lx "\n",
+                  __func__, env->pc, cs->exception_index,
+                  loongarch_exception_name(cs->exception_index),
+                  guest->CSR_BADV);
+
+    root->CSR_ERA = env->pc;
+    root->CSR_BADV = guest->CSR_BADV;
+    /*
+     * BADI is the faulting guest instruction, fetched through the
+     * (non-faulting) stage-2 translation of the guest pc. Only the
+     * direct-address case is decoded; mapped-mode pcs read as 0 for
+     * now.  The L1 only reads it for instruction emulation, so skip
+     * the fetch entirely for interrupt exits - the mapped-mode path
+     * is a full two-stage walk per exit, which the L1 timer tick
+     * would otherwise pay on every tick.
+     */
+    root->CSR_BADI = 0;
+    if (cs->exception_index != EXCCODE_INT) {
+        if (!FIELD_EX64(guest->CSR_CRMD, CSR_CRMD, PG)) {
+            uint64_t gpa = env->pc & loongarch_palen_mask(env);
+            hwaddr hpa;
+
+            if (loongarch_stage2_gpa_to_hpa(env, gpa, &hpa)) {
+                uint32_t insn = 0;
+
+                physical_memory_read(hpa, &insn, 4);
+                root->CSR_BADI = le32_to_cpu(insn);
+            }
+        } else {
+            /*
+             * Mapped-mode guest pc: translate through stage 1 (DMW or
+             * the guest TLB) and stage 2 via the debug translator; a
+             * miss leaves BADI as 0.
+             */
+            TranslateForDebugResult res;
+
+            if (loongarch_cpu_translate_for_debug(env_cpu(env), env->pc,
+                                                  &res)) {
+                uint32_t insn = 0;
+
+                physical_memory_read(res.physaddr, &insn, 4);
+                root->CSR_BADI = le32_to_cpu(insn);
+            }
+        }
+    }
+
+    if (cs->exception_index == EXCCODE_INT) {
+        /*
+         * Host interrupt exit: ECODE must read 0 so L1's exit path
+         * dispatches on ESTAT.IS; its own vectoring never runs.
+         */
+        root->CSR_ESTAT = FIELD_DP64(root->CSR_ESTAT, CSR_ESTAT, ECODE, 0);
+        root->CSR_ESTAT = FIELD_DP64(root->CSR_ESTAT, CSR_ESTAT,
+                                      ESUBCODE, 0);
+        root->CSR_PRMD = FIELD_DP64(root->CSR_PRMD, CSR_PRMD, PPLV,
+                                    FIELD_EX64(root->CSR_CRMD,
+                                               CSR_CRMD, PLV));
+        root->CSR_PRMD = FIELD_DP64(root->CSR_PRMD, CSR_PRMD, PIE,
+                                    FIELD_EX64(root->CSR_CRMD,
+                                               CSR_CRMD, IE));
+        set_pc(env, root->CSR_EENTRY);
+    } else {
+        root->CSR_ESTAT = FIELD_DP64(root->CSR_ESTAT, CSR_ESTAT, ECODE,
+                                      EXCODE_MCODE(cs->exception_index));
+        root->CSR_ESTAT = FIELD_DP64(root->CSR_ESTAT, CSR_ESTAT, ESUBCODE,
+                                      EXCODE_SUBCODE(cs->exception_index));
+        root->CSR_PRMD = FIELD_DP64(root->CSR_PRMD, CSR_PRMD, PPLV,
+                                    FIELD_EX64(root->CSR_CRMD,
+                                               CSR_CRMD, PLV));
+        root->CSR_PRMD = FIELD_DP64(root->CSR_PRMD, CSR_PRMD, PIE,
+                                    FIELD_EX64(root->CSR_CRMD,
+                                               CSR_CRMD, IE));
+        if (vec_size) {
+            vec_size = (1 << vec_size) * 4;
+        }
+        set_pc(env, root->CSR_EENTRY +
+               EXCODE_MCODE(cs->exception_index) * vec_size);
+    }
+
+    root->CSR_CRMD = FIELD_DP64(root->CSR_CRMD, CSR_CRMD, PLV, 0);
+    root->CSR_CRMD = FIELD_DP64(root->CSR_CRMD, CSR_CRMD, IE, 0);
+    root->CSR_GSTAT = FIELD_DP64(root->CSR_GSTAT, CSR_GSTAT, PVM, 0);
+    root->CSR_GSTAT = FIELD_DP64(root->CSR_GSTAT, CSR_GSTAT, VM, 0);
+
+    set_sys(env, VM_LEVEL0);
+    env->in_stage2_walk = false;
+    /*
+     * Root and guest translations live in their own mmu_idx values
+     * (see HELPER(ertn)), so no flush is needed on the exit side
+     * either: root entries never depend on guest state, and the
+     * guest's composed entries are invalidated by its own invtlb
+     * and by the L1's LVZ invtlb ops.
+     */
+    cs->exception_index = -1;
+}
+
 static void loongarch_cpu_do_interrupt(CPUState *cs)
 {
     CPULoongArchState *env = cpu_env(cs);
@@ -43,6 +215,11 @@ static void loongarch_cpu_do_interrupt(CPUState *cs)
     bool tlbfill = FIELD_EX64(sys->CSR_TLBRERA, CSR_TLBRERA, ISTLBR);
     uint32_t vec_size = FIELD_EX64(sys->CSR_ECFG, CSR_ECFG, VS);
     uint64_t last_pc = env->pc;
+
+    if (lvz_deliver_to_root(env)) {
+        loongarch_cpu_do_interrupt_root(cs);
+        return;
+    }
 
     if (cs->exception_index != EXCCODE_INT) {
         qemu_log_mask(CPU_LOG_INT,
@@ -142,6 +319,16 @@ static void loongarch_cpu_do_interrupt(CPUState *cs)
         /* Interrupt */
         uint32_t vector = 0;
         uint32_t pending = FIELD_EX64(sys->CSR_ESTAT, CSR_ESTAT, IS);
+        /*
+         * LVZ: external interrupts arrive through the guest GINTC
+         * VIP field; fan them into the pending set here so the
+         * delivery vector matches cpu_loongarch_hw_interrupts_pending
+         * (VIP bit N = ESTAT IS bit N + 2) and survives the L1
+         * rewriting the guest ESTAT from its software copy.
+         */
+        if (cpu_in_guest_mode(env)) {
+            pending |= FIELD_EX64(sys->CSR_GINTC, CSR_GINTC, VIP) << 2;
+        }
         pending &= FIELD_EX64(sys->CSR_ECFG, CSR_ECFG, LIE);
 
         /* Find the highest-priority interrupt. */
@@ -203,6 +390,24 @@ static inline bool cpu_loongarch_hw_interrupts_enabled(CPULoongArchState *env)
     bool ret = 0;
     CPUSysState *sys = env_sys(env);
 
+    /*
+     * LVZ: while the CPU runs in guest mode, root CRMD.IE is 1
+     * (restored by L1's world switch) and host interrupts must always
+     * be able to exit to L1, regardless of the guest's own CRMD.IE.
+     * Guest-internal interrupts (L1-injected, guest ESTAT) obey the
+     * guest's CRMD.IE like on hardware.
+     */
+    if (cpu_in_guest_mode(env)) {
+        CPUSysState *root = &env->sys_states[VM_LEVEL0];
+        uint32_t rpend = FIELD_EX64(root->CSR_ESTAT, CSR_ESTAT, IS);
+        uint32_t rstat = FIELD_EX64(root->CSR_ECFG, CSR_ECFG, LIE);
+
+        if (rpend & rstat) {
+            return true;
+        }
+        return FIELD_EX64(sys->CSR_CRMD, CSR_CRMD, IE);
+    }
+
     ret = (FIELD_EX64(sys->CSR_CRMD, CSR_CRMD, IE) &&
           !(FIELD_EX64(sys->CSR_DBG, CSR_DBG, DST)));
 
@@ -243,6 +448,12 @@ static TCGTBCPUState loongarch_get_tb_cpu_state(CPUState *cs)
     flags |= FIELD_EX64(sys->CSR_EUEN, CSR_EUEN, SXE) * HW_FLAGS_EUEN_SXE;
     flags |= FIELD_EX64(sys->CSR_EUEN, CSR_EUEN, ASXE) * HW_FLAGS_EUEN_ASXE;
     flags |= is_va32(env) * HW_FLAGS_VA32;
+    /*
+     * LVZ: guest-mode translations use different mmu_idx values and
+     * may hit the same virtual addresses as root mode, so the mode
+     * must be part of the TB flags to keep the TB caches separate.
+     */
+    flags |= cpu_in_guest_mode(env) * HW_FLAGS_GUEST;
 
     return (TCGTBCPUState){ .pc = env->pc, .flags = flags };
 }
@@ -265,9 +476,14 @@ static int loongarch_cpu_mmu_index(CPUState *cs, bool ifetch)
 {
     CPULoongArchState *env = cpu_env(cs);
     CPUSysState *sys = env_sys(env);
+    bool pg = FIELD_EX64(sys->CSR_CRMD, CSR_CRMD, PG);
+    int plv = FIELD_EX64(sys->CSR_CRMD, CSR_CRMD, PLV);
 
-    if (FIELD_EX64(sys->CSR_CRMD, CSR_CRMD, PG)) {
-        return FIELD_EX64(sys->CSR_CRMD, CSR_CRMD, PLV);
+    if (cpu_in_guest_mode(env)) {
+        return pg ? MMU_GUEST_IDX_BASE + plv : MMU_GUEST_DA_IDX;
+    }
+    if (pg) {
+        return plv;
     }
     return MMU_DA_IDX;
 }

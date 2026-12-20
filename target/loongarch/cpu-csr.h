@@ -84,6 +84,14 @@ FIELD(TLBENTRY_64, RPLV, 63, 1)
 FIELD(CSR_ASID, ASID, 0, 10)
 FIELD(CSR_ASID, ASIDBITS, 16, 8)
 
+/* LVZ: Guest TLB control (root CSR) */
+#define LOONGARCH_CSR_GTLBC          0x15 /* Guest TLB control */
+FIELD(CSR_GTLBC, GMTLBSZ, 0, 6)
+FIELD(CSR_GTLBC, USETGID, 12, 1)
+FIELD(CSR_GTLBC, TOTI, 13, 1)
+FIELD(CSR_GTLBC, USES2TGID, 14, 1)
+FIELD(CSR_GTLBC, TGID, 16, 8)
+
 /* Page table base address when badv[47] = 0 */
 #define LOONGARCH_CSR_PGDL           0x19
 /* Page table base address when badv[47] = 1 */
@@ -223,5 +231,36 @@ FIELD(CSR_DBG, ECODE, 16, 6)
 
 #define LOONGARCH_CSR_DERA           0x501 /* Debug era */
 #define LOONGARCH_CSR_DSAVE          0x502 /* Debug save */
+
+/* LVZ root CSRs */
+#define LOONGARCH_CSR_GSTAT          0x50 /* Guest status */
+FIELD(CSR_GSTAT, VM, 0, 1)
+FIELD(CSR_GSTAT, PVM, 1, 1)
+FIELD(CSR_GSTAT, GIDBIT, 4, 6)
+FIELD(CSR_GSTAT, GID, 16, 8)
+
+#define LOONGARCH_CSR_GCFG           0x51 /* Guest config */
+FIELD(CSR_GCFG, SIT, 7, 1)
+FIELD(CSR_GCFG, TITP, 8, 1)
+FIELD(CSR_GCFG, TIT, 9, 1)
+FIELD(CSR_GCFG, TOEP, 10, 1)
+FIELD(CSR_GCFG, TOE, 11, 1)
+FIELD(CSR_GCFG, TOPP, 12, 1)
+FIELD(CSR_GCFG, TOP, 13, 1)
+FIELD(CSR_GCFG, TORUP, 14, 1)
+FIELD(CSR_GCFG, TORU, 15, 1)
+FIELD(CSR_GCFG, GCIP, 16, 4)
+FIELD(CSR_GCFG, GCI, 20, 2)
+FIELD(CSR_GCFG, GPMP, 23, 1)
+FIELD(CSR_GCFG, GPERF, 24, 3)
+
+#define LOONGARCH_CSR_GINTC          0x52 /* Guest interrupt control */
+FIELD(CSR_GINTC, VIP, 0, 8)
+FIELD(CSR_GINTC, PIP, 8, 8)
+FIELD(CSR_GINTC, HC, 16, 8)
+
+#define LOONGARCH_CSR_GCNTC          0x53 /* Guest timer offset */
+
+#define LOONGARCH_CSR_GNMI           0x82 /* Guest NMI */
 
 #endif /* LOONGARCH_CPU_CSR_H */

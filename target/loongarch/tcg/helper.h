@@ -12,7 +12,13 @@ DEF_HELPER_FLAGS_3(asrtgt_du, TCG_CALL_NO_WG, void, env, tl, tl)
 
 DEF_HELPER_FLAGS_3(crc32, TCG_CALL_NO_RWG_SE, tl, tl, tl, tl)
 DEF_HELPER_FLAGS_3(crc32c, TCG_CALL_NO_RWG_SE, tl, tl, tl, tl)
-DEF_HELPER_FLAGS_2(cpucfg, TCG_CALL_NO_RWG_SE, tl, env, tl)
+/*
+ * cpucfg can raise a guest-privileged exception in LVZ guest mode,
+ * so the call must be a TCG sync point: with NO_RWG the register
+ * allocator may keep the architectural registers unspilled and
+ * values written just before the call are lost across the longjmp.
+ */
+DEF_HELPER_2(cpucfg, tl, env, tl)
 
 /* Floating-point helper */
 DEF_HELPER_FLAGS_3(fadd_s, TCG_CALL_NO_WG, i64, env, i64, i64)
@@ -123,6 +129,7 @@ DEF_HELPER_1(tlbrd, void, env)
 DEF_HELPER_1(tlbclr, void, env)
 DEF_HELPER_1(tlbflush, void, env)
 DEF_HELPER_1(invtlb_all, void, env)
+DEF_HELPER_2(invtlb_lvz, void, env, i32)
 DEF_HELPER_2(invtlb_all_g, void, env, i32)
 DEF_HELPER_2(invtlb_all_asid, void, env, tl)
 DEF_HELPER_3(invtlb_page_asid, void, env, tl, tl)
@@ -131,7 +138,13 @@ DEF_HELPER_3(invtlb_page_asid_or_g, void, env, tl, tl)
 DEF_HELPER_4(lddir, tl, env, tl, i32, i32)
 DEF_HELPER_4(ldpte, void, env, tl, tl, i32)
 DEF_HELPER_1(ertn, void, env)
-DEF_HELPER_1(idle, void, env)
+DEF_HELPER_FLAGS_1(gcsr_gintc_sync, TCG_CALL_NO_WG, void, env)
+DEF_HELPER_FLAGS_1(gcsr_estat_rd, TCG_CALL_NO_WG, tl, env)
+DEF_HELPER_FLAGS_1(gcsr_tcfg_sync, TCG_CALL_NO_WG, void, env)
+DEF_HELPER_FLAGS_1(gcsr_tval_sync, TCG_CALL_NO_WG, void, env)
+DEF_HELPER_FLAGS_1(gcsr_ticlr_sync, TCG_CALL_NO_WG, void, env)
+DEF_HELPER_FLAGS_1(gcsr_tval_rd, TCG_CALL_NO_WG, tl, env)
+DEF_HELPER_2(idle, void, env, tl)
 #endif
 
 /* LoongArch LSX  */

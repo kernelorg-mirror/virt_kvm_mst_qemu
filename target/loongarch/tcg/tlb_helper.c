@@ -12,6 +12,7 @@
 #include "cpu.h"
 #include "cpu-mmu.h"
 #include "internals.h"
+#include "system/physmem.h"
 #include "exec/helper-proto.h"
 #include "exec/cputlb.h"
 #include "exec/page-protection.h"
@@ -45,10 +46,24 @@ bool check_ps(CPULoongArchState *env, uint8_t tlb_ps)
 }
 
 static void raise_mmu_exception(CPULoongArchState *env, vaddr address,
-                                MMUAccessType access_type, TLBRet tlb_error)
+                                MMUAccessType access_type, TLBRet tlb_error,
+                                bool stage2_fault, vaddr stage2_addr)
 {
     CPUState *cs = env_cpu(env);
     CPUSysState *sys = env_sys(env);
+
+    if (stage2_fault) {
+        /*
+         * LVZ stage-2 (GPA->HPA) fault: reported with the GPA in
+         * BADV so it exits to L1 rather than refilling inside the
+         * guest.  The guest's TLBRERA must stay untouched: the
+         * fault may be raised from inside the guest's own TLB
+         * refill handler, whose ertn depends on ISTLBR; mark the
+         * exit in env->stage2_exit instead.
+         */
+        env->stage2_exit = true;
+        address = stage2_addr;
+    }
 
     switch (tlb_error) {
     default:
@@ -65,7 +80,10 @@ static void raise_mmu_exception(CPULoongArchState *env, vaddr address,
         } else if (access_type == MMU_INST_FETCH) {
             cs->exception_index = EXCCODE_PIF;
         }
-        sys->CSR_TLBRERA = FIELD_DP64(sys->CSR_TLBRERA, CSR_TLBRERA, ISTLBR, 1);
+        if (!stage2_fault) {
+            sys->CSR_TLBRERA = FIELD_DP64(sys->CSR_TLBRERA, CSR_TLBRERA,
+                                          ISTLBR, 1);
+        }
         break;
     case TLBRET_INVALID:
         /* TLB match with no valid bit */
@@ -95,7 +113,7 @@ static void raise_mmu_exception(CPULoongArchState *env, vaddr address,
         break;
     }
 
-    if (tlb_error == TLBRET_NOMATCH) {
+    if (tlb_error == TLBRET_NOMATCH && !stage2_fault) {
         sys->CSR_TLBRBADV = address;
         if (is_la64(env)) {
             sys->CSR_TLBREHI = FIELD_DP64(sys->CSR_TLBREHI, CSR_TLBREHI_64,
@@ -112,12 +130,37 @@ static void raise_mmu_exception(CPULoongArchState *env, vaddr address,
    }
 }
 
+/*
+ * Softmmu tables that cached translations of the current mode's
+ * TLB bank (env_tlb(env)).  Root-mode TLB operations only change
+ * the root TLB, so they need only drop the root entries (which the
+ * L1 re-establishes slowly, each through a full guest page walk);
+ * guest-mode operations only change the guest TLB, whose composed
+ * entries live in the guest mmu_idx values.
+ */
+int loongarch_mmu_idxmap_for_mode(CPULoongArchState *env)
+{
+    int idxmap = 0;
+    int plv;
+
+    if (cpu_in_guest_mode(env)) {
+        for (plv = 0; plv < 4; plv++) {
+            idxmap |= BIT(MMU_GUEST_IDX_BASE + plv);
+        }
+        return idxmap | BIT(MMU_GUEST_DA_IDX);
+    }
+    for (plv = 0; plv < 4; plv++) {
+        idxmap |= BIT(plv);
+    }
+    return idxmap | BIT(MMU_DA_IDX);
+}
+
 static void invalidate_tlb_entry(CPULoongArchState *env, int index)
 {
     target_ulong addr, mask, pagesize;
     uint8_t tlb_ps;
-    LoongArchTLB *tlb = &env->tlb[index];
-    int idxmap = BIT(MMU_KERNEL_IDX) | BIT(MMU_USER_IDX);
+    LoongArchTLB *tlb = &env_tlb(env)[index];
+    int idxmap = loongarch_mmu_idxmap_for_mode(env);
     uint64_t tlb_vppn = FIELD_EX64(tlb->tlb_misc, TLB_MISC, VPPN);
     bool tlb_v;
 
@@ -127,6 +170,7 @@ static void invalidate_tlb_entry(CPULoongArchState *env, int index)
     addr = (tlb_vppn << R_TLB_MISC_VPPN_SHIFT) & ~mask;
     addr = sextract64(addr, 0, TARGET_VIRT_ADDR_SPACE_BITS);
 
+    loongarch_tcache_flush(env);
     tlb_v = pte_present(env, tlb->tlb_entry0);
     if (tlb_v) {
         tlb_flush_range_by_mmuidx(env_cpu(env), addr, pagesize,
@@ -148,7 +192,7 @@ static void invalidate_tlb(CPULoongArchState *env, int index)
     CPUSysState *sys = env_sys(env);
 
     csr_asid = FIELD_EX64(sys->CSR_ASID, CSR_ASID, ASID);
-    tlb = &env->tlb[index];
+    tlb = &env_tlb(env)[index];
     tlb_e = FIELD_EX64(tlb->tlb_misc, TLB_MISC, E);
     if (!tlb_e) {
         return;
@@ -256,7 +300,7 @@ loongarch_tlb_search_cb(CPULoongArchState *env, vaddr vaddr,
 
     /* Search STLB */
     for (i = 0; i < 8; ++i) {
-        tlb = &env->tlb[i * 256 + stlb_idx];
+        tlb = &env_tlb(env)[i * 256 + stlb_idx];
         tlb_e = FIELD_EX64(tlb->tlb_misc, TLB_MISC, E);
         if (tlb_e) {
             tlb_vppn = FIELD_EX64(tlb->tlb_misc, TLB_MISC, VPPN);
@@ -272,7 +316,7 @@ loongarch_tlb_search_cb(CPULoongArchState *env, vaddr vaddr,
 
     /* Search MTLB */
     for (i = LOONGARCH_STLB; i < LOONGARCH_TLB_MAX; ++i) {
-        tlb = &env->tlb[i];
+        tlb = &env_tlb(env)[i];
         tlb_e = FIELD_EX64(tlb->tlb_misc, TLB_MISC, E);
         if (tlb_e) {
             tlb_vppn = FIELD_EX64(tlb->tlb_misc, TLB_MISC, VPPN);
@@ -302,7 +346,7 @@ static bool loongarch_tlb_search(CPULoongArchState *env, vaddr vaddr,
     csr_asid = FIELD_EX64(sys->CSR_ASID, CSR_ASID, ASID);
     tlb = loongarch_tlb_search_cb(env, vaddr, csr_asid, func);
     if (tlb) {
-        *index = tlb - env->tlb;
+        *index = tlb - env_tlb(env);
         return true;
     }
 
@@ -337,7 +381,7 @@ void HELPER(tlbrd)(CPULoongArchState *env)
     CPUSysState *sys = env_sys(env);
 
     index = FIELD_EX64(sys->CSR_TLBIDX, CSR_TLBIDX, INDEX);
-    tlb = &env->tlb[index];
+    tlb = &env_tlb(env)[index];
     tlb_ps = FIELD_EX64(tlb->tlb_misc, TLB_MISC, PS);
     tlb_e = FIELD_EX64(tlb->tlb_misc, TLB_MISC, E);
 
@@ -367,7 +411,7 @@ static void update_tlb_index(CPULoongArchState *env, MMUContext *context,
     LoongArchTLB *old, new = {};
     bool skip_inv = false, tlb_v0, tlb_v1;
 
-    old = env->tlb + index;
+    old = env_tlb(env) + index;
     fill_tlb_entry(env, &new, context);
     /* Check whether ASID/VPPN is the same */
     if (old->tlb_misc == new.tlb_misc) {
@@ -422,7 +466,7 @@ static int get_tlb_random_index(CPULoongArchState *env, vaddr addr,
         set = -1;
         stlb_idx = (address >> (stlb_ps + 1)) & 0xff; /* [0,255] */
         for (i = 0; i < 8; ++i) {
-            tlb = &env->tlb[i * 256 + stlb_idx];
+            tlb = &env_tlb(env)[i * 256 + stlb_idx];
             tlb_e = FIELD_EX64(tlb->tlb_misc, TLB_MISC, E);
             if (!tlb_e) {
                 set = i;
@@ -445,7 +489,7 @@ static int get_tlb_random_index(CPULoongArchState *env, vaddr addr,
         /* Only write into MTLB */
         index = -1;
         for (i = LOONGARCH_STLB; i < LOONGARCH_TLB_MAX; i++) {
-            tlb = &env->tlb[i];
+            tlb = &env_tlb(env)[i];
             tlb_e = FIELD_EX64(tlb->tlb_misc, TLB_MISC, E);
 
             if (!tlb_e) {
@@ -488,7 +532,7 @@ void HELPER(tlbfill)(CPULoongArchState *env)
     sptw_prepare_context(env, &context);
     index = get_tlb_random_index(env, entryhi, pagesize);
     invalidate_tlb(env, index);
-    fill_tlb_entry(env, env->tlb + index, &context);
+    fill_tlb_entry(env, env_tlb(env) + index, &context);
 }
 
 void HELPER(tlbclr)(CPULoongArchState *env)
@@ -504,7 +548,7 @@ void HELPER(tlbclr)(CPULoongArchState *env)
     if (index < LOONGARCH_STLB) {
         /* STLB. One line per operation */
         for (i = 0; i < 8; i++) {
-            tlb = &env->tlb[i * 256 + (index % 256)];
+            tlb = &env_tlb(env)[i * 256 + (index % 256)];
             tlb_asid = FIELD_EX64(tlb->tlb_misc, TLB_MISC, ASID);
             tlb_g = FIELD_EX64(tlb->tlb_entry0, TLBENTRY, G);
             if (!tlb_g && tlb_asid == csr_asid) {
@@ -514,7 +558,7 @@ void HELPER(tlbclr)(CPULoongArchState *env)
     } else if (index < LOONGARCH_TLB_MAX) {
         /* All MTLB entries */
         for (i = LOONGARCH_STLB; i < LOONGARCH_TLB_MAX; i++) {
-            tlb = &env->tlb[i];
+            tlb = &env_tlb(env)[i];
             tlb_asid = FIELD_EX64(tlb->tlb_misc, TLB_MISC, ASID);
             tlb_g = FIELD_EX64(tlb->tlb_entry0, TLBENTRY, G);
             if (!tlb_g && tlb_asid == csr_asid) {
@@ -523,7 +567,8 @@ void HELPER(tlbclr)(CPULoongArchState *env)
         }
     }
 
-    tlb_flush(env_cpu(env));
+    loongarch_tcache_flush(env);
+    tlb_flush_by_mmuidx(env_cpu(env), loongarch_mmu_idxmap_for_mode(env));
 }
 
 void HELPER(tlbflush)(CPULoongArchState *env)
@@ -537,40 +582,113 @@ void HELPER(tlbflush)(CPULoongArchState *env)
         /* STLB. One line per operation */
         for (i = 0; i < 8; i++) {
             int s_idx = i * 256 + (index % 256);
-            env->tlb[s_idx].tlb_misc = FIELD_DP64(env->tlb[s_idx].tlb_misc,
+            env_tlb(env)[s_idx].tlb_misc = FIELD_DP64(env_tlb(env)[s_idx].tlb_misc,
                                                   TLB_MISC, E, 0);
         }
     } else if (index < LOONGARCH_TLB_MAX) {
         /* All MTLB entries */
         for (i = LOONGARCH_STLB; i < LOONGARCH_TLB_MAX; i++) {
-            env->tlb[i].tlb_misc = FIELD_DP64(env->tlb[i].tlb_misc,
+            env_tlb(env)[i].tlb_misc = FIELD_DP64(env_tlb(env)[i].tlb_misc,
                                               TLB_MISC, E, 0);
         }
     }
 
-    tlb_flush(env_cpu(env));
+    loongarch_tcache_flush(env);
+    tlb_flush_by_mmuidx(env_cpu(env), loongarch_mmu_idxmap_for_mode(env));
 }
 
 void HELPER(invtlb_all)(CPULoongArchState *env)
 {
     for (int i = 0; i < LOONGARCH_TLB_MAX; i++) {
-        env->tlb[i].tlb_misc = FIELD_DP64(env->tlb[i].tlb_misc,
+        env_tlb(env)[i].tlb_misc = FIELD_DP64(env_tlb(env)[i].tlb_misc,
                                           TLB_MISC, E, 0);
     }
-    tlb_flush(env_cpu(env));
+    loongarch_tcache_flush(env);
+    tlb_flush_by_mmuidx(env_cpu(env), loongarch_mmu_idxmap_for_mode(env));
+}
+
+/*
+ * LVZ invtlb ops, used by L1's KVM for stage-1/stage-2 maintenance:
+ *   0x10 INVTLB_ALLGID_GVA_TO_GPA   flush guest TLB (all gids)
+ *   0x11 INVTLB_ALLGID_GPA_TO_HPA   flush stage-2 (page tables only)
+ *   0x12 INVTLB_ALLGID              flush root and guest TLBs
+ *   0x13 INVTLB_GID_GVA_TO_GPA      flush guest TLB (one gid)
+ *   0x14 INVTLB_GID_GPA_TO_HPA      flush stage-2 (one gid)
+ *   0x15 INVTLB_GID_ALL             flush root and guest TLBs (one gid)
+ *   0x16 INVTLB_GID_ADDR            flush stage-2 page (one gid, addr)
+ * The QEMU softmmu TLB caches composed GVA->HPA entries, so every
+ * stage-2 invalidation must flush it as well; gid filtering is not
+ * implemented (everything is flushed).
+ */
+void HELPER(invtlb_lvz)(CPULoongArchState *env, uint32_t op)
+{
+    bool flush_root, flush_guest;
+    int guest_idxmap = 0;
+    int plv;
+
+    for (plv = 0; plv < 4; plv++) {
+        guest_idxmap |= BIT(MMU_GUEST_IDX_BASE + plv);
+    }
+    guest_idxmap |= BIT(MMU_GUEST_DA_IDX);
+
+    switch (op) {
+    case 0x10:      /* INVTLB_ALLGID_GVA_TO_GPA */
+    case 0x13:      /* INVTLB_GID_GVA_TO_GPA */
+        flush_root = false;
+        flush_guest = true;
+        break;
+    case 0x11:      /* INVTLB_ALLGID_GPA_TO_HPA */
+    case 0x14:      /* INVTLB_GID_GPA_TO_HPA */
+    case 0x16:      /* INVTLB_GID_ADDR */
+        flush_root = false;
+        flush_guest = false;
+        break;
+    case 0x12:      /* INVTLB_ALLGID */
+    case 0x15:      /* INVTLB_GID_ALL */
+    default:
+        flush_root = true;
+        flush_guest = true;
+        break;
+    }
+
+    if (flush_guest) {
+        for (int i = 0; i < LOONGARCH_TLB_MAX; i++) {
+            env->gtlb[i].tlb_misc = FIELD_DP64(env->gtlb[i].tlb_misc,
+                                               TLB_MISC, E, 0);
+        }
+    }
+    if (flush_root) {
+        for (int i = 0; i < LOONGARCH_TLB_MAX; i++) {
+            env->tlb[i].tlb_misc = FIELD_DP64(env->tlb[i].tlb_misc,
+                                              TLB_MISC, E, 0);
+        }
+    }
+    /*
+     * Root-mode translations never depend on stage 2 or on the guest
+     * TLB, so a guest-TLB or stage-2 flush only needs to drop the
+     * composed guest entries; conversely a root-TLB flush does not
+     * disturb them (the L1 re-establishes each one only slowly,
+     * through a full stage-2 walk).
+     */
+    loongarch_tcache_flush(env);
+    tlb_flush_by_mmuidx(env_cpu(env),
+                        (flush_root ? loongarch_mmu_idxmap_for_mode(env)
+                                    : 0) |
+                        (flush_guest ? guest_idxmap : 0));
 }
 
 void HELPER(invtlb_all_g)(CPULoongArchState *env, uint32_t g)
 {
     for (int i = 0; i < LOONGARCH_TLB_MAX; i++) {
-        LoongArchTLB *tlb = &env->tlb[i];
+        LoongArchTLB *tlb = &env_tlb(env)[i];
         uint8_t tlb_g = FIELD_EX64(tlb->tlb_entry0, TLBENTRY, G);
 
         if (tlb_g == g) {
             tlb->tlb_misc = FIELD_DP64(tlb->tlb_misc, TLB_MISC, E, 0);
         }
     }
-    tlb_flush(env_cpu(env));
+    loongarch_tcache_flush(env);
+    tlb_flush_by_mmuidx(env_cpu(env), loongarch_mmu_idxmap_for_mode(env));
 }
 
 void HELPER(invtlb_all_asid)(CPULoongArchState *env, target_ulong info)
@@ -578,7 +696,7 @@ void HELPER(invtlb_all_asid)(CPULoongArchState *env, target_ulong info)
     uint16_t asid = info & R_CSR_ASID_ASID_MASK;
 
     for (int i = 0; i < LOONGARCH_TLB_MAX; i++) {
-        LoongArchTLB *tlb = &env->tlb[i];
+        LoongArchTLB *tlb = &env_tlb(env)[i];
         uint8_t tlb_g = FIELD_EX64(tlb->tlb_entry0, TLBENTRY, G);
         uint16_t tlb_asid = FIELD_EX64(tlb->tlb_misc, TLB_MISC, ASID);
 
@@ -586,7 +704,8 @@ void HELPER(invtlb_all_asid)(CPULoongArchState *env, target_ulong info)
             tlb->tlb_misc = FIELD_DP64(tlb->tlb_misc, TLB_MISC, E, 0);
         }
     }
-    tlb_flush(env_cpu(env));
+    loongarch_tcache_flush(env);
+    tlb_flush_by_mmuidx(env_cpu(env), loongarch_mmu_idxmap_for_mode(env));
 }
 
 void HELPER(invtlb_page_asid)(CPULoongArchState *env, target_ulong info,
@@ -599,7 +718,7 @@ void HELPER(invtlb_page_asid)(CPULoongArchState *env, target_ulong info,
     func = tlb_match_asid;
     tlb = loongarch_tlb_search_cb(env, addr, asid, func);
     if (tlb) {
-        invalidate_tlb(env, tlb - env->tlb);
+        invalidate_tlb(env, tlb - env_tlb(env));
     }
 }
 
@@ -613,7 +732,7 @@ void HELPER(invtlb_page_asid_or_g)(CPULoongArchState *env,
     func = tlb_match_any;
     tlb = loongarch_tlb_search_cb(env, addr, asid, func);
     if (tlb) {
-        invalidate_tlb(env, tlb - env->tlb);
+        invalidate_tlb(env, tlb - env_tlb(env));
     }
 }
 
@@ -629,6 +748,63 @@ static void ptw_update_tlb(CPULoongArchState *env, MMUContext *context)
     update_tlb_index(env, context, index);
 }
 
+/*
+ * Translation-result cache.  See cpu.h.  Direct-mapped on the
+ * target-page number; an ASID/mmu_idx mismatch or a permission
+ * mismatch just misses and falls back to the full walk, so the
+ * cache never needs to raise anything itself.
+ */
+static LoongArchTCacheEntry *tcache_slot(CPULoongArchState *env,
+                                         vaddr address)
+{
+    return &env->tcache[(address >> TARGET_PAGE_BITS) &
+                        (LOONGARCH_TCACHE_SIZE - 1)];
+}
+
+void loongarch_tcache_flush(CPULoongArchState *env)
+{
+    memset(env->tcache, 0, sizeof(env->tcache));
+}
+
+static bool tcache_lookup(CPULoongArchState *env, vaddr address,
+                          MMUAccessType access_type, int mmu_idx,
+                          MMUContext *context)
+{
+    const LoongArchTCacheEntry *e = tcache_slot(env, address);
+    uint32_t need;
+
+    if (!e->valid || e->vaddr != (address & TARGET_PAGE_MASK) ||
+        e->mmu_idx != mmu_idx ||
+        e->asid != env_sys(env)->CSR_ASID) {
+        return false;
+    }
+    need = access_type == MMU_DATA_STORE ? PAGE_WRITE :
+           access_type == MMU_INST_FETCH ? PAGE_EXEC : PAGE_READ;
+    if (!(e->prot & need)) {
+        /* Let the full walk produce the right fault. */
+        return false;
+    }
+    context->physical = e->physical;
+    context->prot = e->prot;
+    context->ps = e->ps;
+    return true;
+}
+
+static void tcache_insert(CPULoongArchState *env, vaddr address, int mmu_idx,
+                          const MMUContext *context, uint32_t prot)
+{
+    LoongArchTCacheEntry *e = tcache_slot(env, address);
+
+    e->vaddr = address & TARGET_PAGE_MASK;
+    e->asid = env_sys(env)->CSR_ASID;
+    e->physical = context->physical;
+    e->pte = context->pte;
+    e->prot = prot;
+    e->mmu_idx = mmu_idx;
+    e->ps = context->ps;
+    e->valid = true;
+}
+
 bool loongarch_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                             MMUAccessType access_type, int mmu_idx,
                             bool probe, uintptr_t retaddr)
@@ -642,9 +818,23 @@ bool loongarch_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
     /* Data access */
     context.addr = address;
     context.tlb_index = -1;
+    context.stage2_fault = false;
+    if (tcache_lookup(env, address, access_type, mmu_idx, &context)) {
+        tlb_set_page(cs, address & TARGET_PAGE_MASK,
+                     context.physical & TARGET_PAGE_MASK, context.prot,
+                     mmu_idx, TARGET_PAGE_SIZE);
+        return true;
+    }
     ret = get_physical_address(env, &context, access_type, mmu_idx, 0);
+    /*
+     * The A/D pre-check below is root-only: in guest mode the
+     * stage-2 walker has overwritten context.pte with the stage-2
+     * PTE, and the hardware walk in the block after it performs the
+     * stage-1 A/D update on the stage-1 PTE itself.
+     */
     if (ret == TLBRET_MATCH && context.mmu_index != MMU_DA_IDX
-        && cpu_has_ptw(env)) {
+        && context.mmu_index != MMU_GUEST_DA_IDX
+        && cpu_has_ptw(env) && !cpu_in_guest_mode(env)) {
         bool need_update = true;
 
         if (access_type == MMU_DATA_STORE && pte_dirty(context.pte)) {
@@ -664,6 +854,28 @@ bool loongarch_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
         if (ret == TLBRET_NOMATCH || ret == TLBRET_INVALID) {
             ret = loongarch_ptw(env, &context, access_type, mmu_idx, 0);
             if (ret == TLBRET_MATCH) {
+                if (cpu_in_guest_mode(env)) {
+                    /*
+                     * LVZ: the walk produced a stage-1 translation,
+                     * i.e. a GPA.  Compose it with stage 2 before
+                     * anything is cached: the composed entry may
+                     * only allow what both stages allow, and a
+                     * stage-2 miss must exit to L1 (kvm_map_page
+                     * fixes the mapping) rather than refill inside
+                     * the guest.
+                     */
+                    int s1_prot = context.prot;
+                    TLBRet s2_ret = loongarch_stage2_ptw(env, &context,
+                                                         access_type);
+
+                    if (s2_ret != TLBRET_MATCH) {
+                        ret = s2_ret;
+                    } else {
+                        context.prot &= s1_prot;
+                    }
+                }
+            }
+            if (ret == TLBRET_MATCH) {
                 ptw_update_tlb(env, &context);
             }
         } else if (context.tlb_index >= 0) {
@@ -682,9 +894,15 @@ bool loongarch_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
          * Store walks have already handled D, but context.pte may still
          * contain its old value. Direct mappings have no PTE to check.
          */
-        if (cpu_has_ptw(env) && context.mmu_index != MMU_DA_IDX &&
-            access_type != MMU_DATA_STORE && !pte_dirty(context.pte)) {
+        if (cpu_has_ptw(env) && context.mmu_index != MMU_DA_IDX
+            && context.mmu_index != MMU_GUEST_DA_IDX
+            && access_type != MMU_DATA_STORE && !pte_dirty(context.pte)) {
             prot &= ~PAGE_WRITE;
+        }
+
+        if (context.mmu_index != MMU_DA_IDX &&
+            context.mmu_index != MMU_GUEST_DA_IDX) {
+            tcache_insert(env, address, mmu_idx, &context, prot);
         }
 
         tlb_set_page(cs, address & TARGET_PAGE_MASK,
@@ -702,7 +920,8 @@ bool loongarch_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
     if (probe) {
         return false;
     }
-    raise_mmu_exception(env, address, access_type, ret);
+    raise_mmu_exception(env, address, access_type, ret,
+                        context.stage2_fault, context.physical);
     cpu_loop_exit_restore(cs, retaddr);
 }
 
@@ -735,6 +954,37 @@ static inline uint64_t loongarch_sanitize_hw_pte(CPULoongArchState *env,
     pte &= env->hw_pte_mask;
 
     return (pte & ~ppn_mask) | ((pte & ppn_mask) & palen_mask);
+}
+
+/*
+ * LVZ: the page-walk helper instructions (lddir/ldpte) executed by
+ * the guest walk the L2 page tables, whose addresses are GPAs.
+ * Translate each table read through the stage-2 tables first; a
+ * stage-2 miss on a table page exits to L1 (kvm_map_page fixes the
+ * mapping) and the walk restarts when the guest is re-entered.
+ */
+static uint64_t ptw_ldq(CPULoongArchState *env, uint64_t addr,
+                        uintptr_t ra)
+{
+    if (cpu_in_guest_mode(env)) {
+        MMUContext ctx = { .physical = addr, .addr = addr };
+        TLBRet ret = loongarch_stage2_ptw(env, &ctx, MMU_DATA_LOAD);
+        uint64_t val = 0;
+
+        if (ret != TLBRET_MATCH) {
+            raise_mmu_exception(env, addr, MMU_DATA_LOAD, ret,
+                                ctx.stage2_fault, ctx.physical);
+            cpu_loop_exit_restore(env_cpu(env), ra);
+        }
+        /*
+         * ctx.physical is now the HPA; it must NOT go through the
+         * softmmu again (the translated address would be treated as
+         * a guest VA and re-translated through stage 2).
+         */
+        physical_memory_read(ctx.physical, &val, 8);
+        return le64_to_cpu(val);
+    }
+    return cpu_ldq_le_data_ra(env, addr, ra);
 }
 
 target_ulong HELPER(lddir)(CPULoongArchState *env, target_ulong base,
@@ -772,7 +1022,7 @@ target_ulong HELPER(lddir)(CPULoongArchState *env, target_ulong base,
     get_dir_base_width(env, &dir_base, &dir_width, level);
     index = (badvaddr >> dir_base) & ((1 << dir_width) - 1);
     phys = base | index << 3;
-    val = cpu_ldq_le_data_ra(env, phys, GETPC());
+    val = ptw_ldq(env, phys, GETPC());
 
     return val & palen_mask;
 }
@@ -840,7 +1090,7 @@ void HELPER(ldpte)(CPULoongArchState *env, target_ulong base, target_ulong odd,
         ptoffset0 = ptindex << 3;
         ptoffset1 = (ptindex + 1) << 3;
         phys = base | (odd ? ptoffset1 : ptoffset0);
-        pte_raw = cpu_ldq_le_data_ra(env, phys, GETPC());
+        pte_raw = ptw_ldq(env, phys, GETPC());
         tmp0 = loongarch_sanitize_hw_pte(env, pte_raw);
         ps = ptbase;
     }
@@ -858,7 +1108,7 @@ static TLBRet loongarch_map_tlb_entry(CPULoongArchState *env,
                                       MMUAccessType access_type, int index,
                                       int mmu_idx)
 {
-    const LoongArchTLB *tlb = &env->tlb[index];
+    const LoongArchTLB *tlb = &env_tlb(env)[index];
     uint8_t tlb_ps, n;
 
     tlb_ps = FIELD_EX64(tlb->tlb_misc, TLB_MISC, PS);
