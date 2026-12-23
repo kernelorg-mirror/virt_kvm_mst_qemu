@@ -143,6 +143,8 @@ void s390_cpu_system_init(Object *obj)
                         s390_cpu_get_crash_info_qom, NULL, NULL, NULL);
     cpu->env.tod_timer =
         timer_new_ns(QEMU_CLOCK_VIRTUAL, s390x_tod_timer, cpu);
+    cpu->env.sie_tick_timer =
+        timer_new_ns(QEMU_CLOCK_VIRTUAL, s390x_sie_tick, cpu);
     cpu->env.cpu_timer =
         timer_new_ns(QEMU_CLOCK_VIRTUAL, s390x_cpu_timer, cpu);
     s390_cpu_set_state(S390_CPU_STATE_STOPPED, cpu);
@@ -177,6 +179,7 @@ void s390_cpu_finalize(Object *obj)
     S390CPU *cpu = S390_CPU(obj);
 
     timer_free(cpu->env.tod_timer);
+    timer_free(cpu->env.sie_tick_timer);
     timer_free(cpu->env.cpu_timer);
 
     qemu_unregister_reset(s390_cpu_machine_reset_cb, cpu);

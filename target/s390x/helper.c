@@ -21,7 +21,10 @@
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "s390x-internal.h"
+#include "tcg/tcg_s390x.h"
 #include "qemu/timer.h"
+#include "hw/s390x/tod.h"
+#include "tcg/s390-tod.h"
 #include "hw/s390x/ioinst.h"
 #include "system/hw_accel.h"
 #include "system/memory.h"
@@ -31,12 +34,61 @@
 
 void s390x_tod_timer(void *opaque)
 {
-    cpu_inject_clock_comparator((S390CPU *) opaque);
+    S390CPU *cpu = opaque;
+    CPUS390XState *env = &cpu->env;
+
+    cpu_inject_clock_comparator(cpu);
+
+    /*
+     * While SIE is emulated, the fired comparator may belong to the L2
+     * (its deadline was armed because it was the earlier one).  If the
+     * L2 masks external interrupts, the pending bit alone never breaks
+     * its TB loop again, so the L1 deadline would never be seen: the
+     * SIE exit check only runs when a timer fire kicks the vCPU.  Re-
+     * arm the timer for the L1 deadline so that happens.
+     */
+    if (env->sie_active && env->sie_ckc != -1ULL) {
+        uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        uint64_t now_tod = s390_get_todstate()->base.low + time2tod(now);
+
+        if (env->sie_ckc > now_tod) {
+            timer_mod(env->tod_timer,
+                      now + tod2time(env->sie_ckc - now_tod));
+        }
+    }
 }
 
 void s390x_cpu_timer(void *opaque)
 {
-    cpu_inject_cpu_timer((S390CPU *) opaque);
+    S390CPU *cpu = opaque;
+    CPUS390XState *env = &cpu->env;
+    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    cpu_inject_cpu_timer(cpu);
+
+    /* Same as s390x_tod_timer() for the CPU timer deadline. */
+    if (env->sie_active && env->sie_cputm > now) {
+        timer_mod(env->cpu_timer, env->sie_cputm);
+    }
+}
+
+/*
+ * The SIE tick: real hardware ends the SIE on every host timer
+ * interrupt, which lets the L1 kernel run its scheduler and deliver
+ * its own pending events (signals, timers).  A guest that spins
+ * without intercepting would otherwise keep the L1 inside the SIE
+ * forever.  Break out periodically; the exit carries the external
+ * request intercept code, which the L1 kernel treats as "recheck and
+ * re-enter".
+ */
+void s390x_sie_tick(void *opaque)
+{
+    S390CPU *cpu = opaque;
+    CPUS390XState *env = &cpu->env;
+
+    if (env->sie_active) {
+        cpu_interrupt(CPU(cpu), CPU_INTERRUPT_HARD);
+    }
 }
 
 hwaddr s390_cpu_get_phys_addr_debug(CPUState *cs, vaddr addr)
@@ -80,6 +132,16 @@ void s390_handle_wait(S390CPU *cpu)
 {
     CPUState *cs = CPU(cpu);
 
+#ifdef CONFIG_TCG
+    /* a waiting L2 with nothing to deliver ends the SIE, see
+     * s390_sie_exit_wait(); with a deliverable interrupt pending, halt
+     * instead so the delivery wakes the L2 like hardware would */
+    if (cpu->env.sie_active) {
+        if (!s390_cpu_has_int(cpu)) {
+            s390_sie_exit_wait(&cpu->env);
+        }
+    }
+#endif
     s390_cpu_halt(cpu);
 
     if (s390_count_running_cpus() == 0) {
@@ -92,12 +154,47 @@ void s390_handle_wait(S390CPU *cpu)
     }
 }
 
+/*
+ * Address of a lowcore field while SIE is emulated: the L2 prefix pages
+ * are guest absolute addresses and may map to non-contiguous L0 pages,
+ * so each page has to be translated through the gmap separately.
+ */
+hwaddr s390_sie_lc_addr(CPUS390XState *env, uint64_t off)
+{
+    if (!env->sie_active) {
+        return env->psa + off;
+    }
+    return env->sie_lowcore_abs[off >> 12] + (off & (TARGET_PAGE_SIZE - 1));
+}
+
 LowCore *cpu_map_lowcore(CPUS390XState *env)
 {
     LowCore *lowcore;
     hwaddr len = sizeof(LowCore);
     CPUState *cs = env_cpu(env);
     const MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
+
+    if (env->sie_active) {
+        /*
+         * While SIE is emulated, the lowcore belongs to the L2 and is
+         * only reachable through the gmap; the two prefix pages may be
+         * non-contiguous in L0, so bounce through a copy.
+         */
+        static LowCore *bounce;
+        int i;
+
+        if (!bounce) {
+            bounce = g_malloc0(sizeof(LowCore));
+        }
+        for (i = 0; i < 2; i++) {
+            hwaddr addr = s390_sie_lc_addr(env, i * TARGET_PAGE_SIZE);
+
+            address_space_rw(cs->as, addr, attrs,
+                             (uint8_t *)bounce + i * TARGET_PAGE_SIZE,
+                             TARGET_PAGE_SIZE, false);
+        }
+        return bounce;
+    }
 
     lowcore = address_space_map(cs->as, env->psa, &len, true, attrs);
 
@@ -111,6 +208,19 @@ LowCore *cpu_map_lowcore(CPUS390XState *env)
 void cpu_unmap_lowcore(CPUS390XState *env, LowCore *lowcore)
 {
     AddressSpace *as = env_cpu(env)->as;
+
+    if (env->sie_active) {
+        int i;
+
+        for (i = 0; i < 2; i++) {
+            hwaddr addr = s390_sie_lc_addr(env, i * TARGET_PAGE_SIZE);
+
+            address_space_rw(as, addr, MEMTXATTRS_UNSPECIFIED,
+                             (uint8_t *)lowcore + i * TARGET_PAGE_SIZE,
+                             TARGET_PAGE_SIZE, true);
+        }
+        return;
+    }
 
     address_space_unmap(as, lowcore, sizeof(LowCore), true, sizeof(LowCore));
 }

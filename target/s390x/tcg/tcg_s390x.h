@@ -27,6 +27,10 @@ G_NORETURN void tcg_s390_vector_exception(CPUS390XState *env, uint32_t vxc,
 #ifndef CONFIG_USER_ONLY
 void s390_cpu_recompute_watchpoints(CPUState *cs);
 void s390x_cpu_debug_excp_handler(CPUState *cs);
+void s390_sie_maybe_exit(CPUS390XState *env);
+G_NORETURN void s390_sie_exit_wait(CPUS390XState *env);
+G_NORETURN void s390_sie_exit_fault(CPUS390XState *env, int code,
+                                    uint64_t tec);
 #endif
 
 #endif /* TCG_S390X_H */

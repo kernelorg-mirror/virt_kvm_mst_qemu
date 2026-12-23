@@ -48,7 +48,7 @@ static void trigger_access_exception(CPUS390XState *env, uint32_t type,
         CPUState *cs = env_cpu(env);
         if (type != PGM_ADDRESSING) {
             address_space_stq_be(cs->as,
-                                 env->psa + offsetof(LowCore, trans_exc_code),
+                                 s390_sie_lc_addr(env, offsetof(LowCore, trans_exc_code)),
                                  tec, MEMTXATTRS_UNSPECIFIED, NULL);
         }
         trigger_pgm_exception(env, type);
@@ -121,6 +121,32 @@ static inline bool read_table_entry(CPUS390XState *env, hwaddr gaddr,
      *
      * We treat them as absolute addresses and don't wrap them.
      */
+    /*
+     * While SIE is emulated, the tables being walked live in L2
+     * memory: the L2 "physical" address must go through the L1 gmap
+     * first.  The gmap's own tables live in L1 memory, i.e. at L0
+     * absolute addresses, so a gmap walk itself must not recurse.
+     */
+    if (env->sie_active && !env->sie_gmap_walk) {
+        uint64_t tec;
+        hwaddr raddr = gaddr;
+        int exc = s390_sie_gmap_translate(env, &raddr, MMU_DATA_LOAD,
+                                          &tec, NULL);
+
+        if (exc) {
+            /*
+             * A gmap miss while reading the L2 page tables is a host
+             * fault: the L1 must populate the gmap and retry the SIE,
+             * not raise a fault inside the L2.
+             */
+            env->sie_gmap_fault_code = exc;
+            env->sie_gmap_fault_tec = tec;
+            return false;
+        }
+        /* the gmap translation yields the page frame only; keep the
+         * offset of the entry inside the table page */
+        gaddr = raddr + (gaddr & (TARGET_PAGE_SIZE - 1));
+    }
     *entry = address_space_ldq_be(cs->as, gaddr, MEMTXATTRS_UNSPECIFIED, &ret);
 
     return ret == MEMTX_OK;
@@ -128,7 +154,7 @@ static inline bool read_table_entry(CPUS390XState *env, hwaddr gaddr,
 
 static int mmu_translate_asce(CPUS390XState *env, vaddr vaddr,
                               uint64_t asc, uint64_t asce, hwaddr *raddr,
-                              int *flags)
+                              int *flags, bool *large_page)
 {
     const bool edat1 = (env->cregs[0] & CR0_EDAT) &&
                        s390_has_feat(S390_FEAT_EDAT);
@@ -244,6 +270,7 @@ static int mmu_translate_asce(CPUS390XState *env, vaddr vaddr,
             }
             *raddr = (entry & REGION3_ENTRY_RFAA) |
                      (vaddr & ~REGION3_ENTRY_RFAA);
+            *large_page = true;
             return 0;
         }
         if (VADDR_SEGMENT_TL(vaddr) < (entry & REGION_ENTRY_TF) >> 6 ||
@@ -274,6 +301,7 @@ static int mmu_translate_asce(CPUS390XState *env, vaddr vaddr,
             }
             *raddr = (entry & SEGMENT_ENTRY_SFAA) |
                      (vaddr & ~SEGMENT_ENTRY_SFAA);
+            *large_page = true;
             return 0;
         }
         gaddr = (entry & SEGMENT_ENTRY_ORIGIN) + VADDR_PAGE_TX(vaddr) * 8;
@@ -385,10 +413,86 @@ static void mmu_handle_skey(hwaddr addr, int rw, int *flags)
  *               there is an exception to raise
  * @return       0 = success, != 0, the exception to raise
  */
+/*
+ * While SIE is emulated, the guest absolute address produced by the
+ * first-level translation is not an L0 guest absolute address: like real
+ * hardware (see __sie64a loading the host CR1 with the gmap ASCE), it has
+ * to go through L1's gmap shadow tables, which are ordinary s390 region/
+ * segment/page tables living in L1 memory.  A fault of this second-level
+ * translation is a host fault and is routed to L1 via s390_sie_exit_fault().
+ */
+int s390_sie_gmap_translate(CPUS390XState *env, hwaddr *raddr, int rw,
+                            uint64_t *tec, int *prot)
+{
+    uint64_t cr0 = env->cregs[0], cr1 = env->cregs[1];
+    int flags = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
+    hwaddr gaddr = *raddr;
+    int r;
+
+    /*
+     * The L1 kernel's gmap fault handling asserts on the ASCE space in
+     * the TEID (kvm_s390_assert_primary_as: PSW_BITS_AS_PRIMARY = 0),
+     * so the space field must say primary here - not the PSW ASC
+     * encoding that QEMU's own fault TEIDs use.
+     */
+    *tec = (gaddr & TARGET_PAGE_MASK) |
+           (rw == MMU_DATA_STORE ? FS_WRITE : FS_READ);
+
+    /* the gmap shadow tables are walked with the L1 CR0/CR1 */
+    env->cregs[0] = env->sie_cregs[0];
+    env->cregs[1] = env->sie_cregs[1];
+    env->sie_gmap_walk = true;
+    bool large_page = false;
+
+    r = mmu_translate_asce(env, gaddr & TARGET_PAGE_MASK, PSW_ASC_PRIMARY,
+                           env->sie_cregs[1], raddr, &flags, &large_page);
+    env->sie_gmap_walk = false;
+    env->cregs[0] = cr0;
+    env->cregs[1] = cr1;
+
+    /*
+     * A store to a write-protected gmap pte (P bit - a clean page or
+     * the shared zero page the L1 maps untouched guest pages to) must
+     * not be performed: like hardware, raise a host protection fault
+     * so the L1 breaks COW / marks the page dirty and re-enters the
+     * SIE.  Otherwise the store would land in the L1's shared zero
+     * page and the L2's data would be lost (and the L1 corrupted).
+     * Bit 61 of the TEID is the protection indication, matching
+     * mmu_translate's DAT-protection TEIDs.
+     */
+    if (!r && rw == MMU_DATA_STORE && !(flags & PAGE_WRITE)) {
+        *tec |= 0x4;
+        return PGM_PROTECTION;
+    }
+
+    /*
+     * An instruction fetch of a gmap pte the L1 marked
+     * non-executable (instruction-execution-protection) must exit as
+     * a host protection fault as well, with the fetch and protection
+     * indications set like mmu_translate's IEP TEIDs.
+     */
+    if (!r && rw == MMU_INST_FETCH && !(flags & PAGE_EXEC)) {
+        *tec |= 0x84;
+        return PGM_PROTECTION;
+    }
+
+    /*
+     * The gmap permissions must also restrict the guest TLB entry:
+     * without this, a load would fill the entry with the guest's
+     * (write-enabled) permissions and a later store would hit it
+     * directly, bypassing the write protection check above.
+     */
+    if (!r && prot) {
+        *prot = flags;
+    }
+    return r;
+}
+
 int mmu_translate(CPUS390XState *env, vaddr vaddr, int rw, uint64_t asc,
                   hwaddr *raddr, int *flags, uint64_t *tec)
 {
     uint64_t asce;
+    bool large_page = false;
     int r;
 
     *tec = (vaddr & TARGET_PAGE_MASK) | (asc >> 46) |
@@ -436,7 +540,8 @@ int mmu_translate(CPUS390XState *env, vaddr vaddr, int rw, uint64_t asc,
     }
 
     /* perform the DAT translation */
-    r = mmu_translate_asce(env, vaddr, asc, asce, raddr, flags);
+    r = mmu_translate_asce(env, vaddr, asc, asce, raddr, flags,
+                           &large_page);
     if (unlikely(r)) {
         return r;
     }
@@ -457,8 +562,16 @@ int mmu_translate(CPUS390XState *env, vaddr vaddr, int rw, uint64_t asc,
 
 nodat:
     if (rw >= 0) {
-        /* Convert real address -> absolute address */
-        *raddr = mmu_real2abs(env, *raddr);
+        /*
+         * Convert real address -> absolute address.  A large page
+         * (segment- or region-format-control entry) is not subject
+         * to prefixing: kvm-unit-tests' edat "large, prefixing"
+         * relies on a small-page access to the prefix area being
+         * swapped while the large-page alias sees the absolute page.
+         */
+        if (!large_page) {
+            *raddr = mmu_real2abs(env, *raddr);
+        }
 
         if (!mmu_absolute_addr_valid(*raddr, rw == MMU_DATA_STORE)) {
             *tec = 0; /* unused */

@@ -323,6 +323,7 @@ void s390_cpu_dump_state(CPUState *cpu, FILE *f, int flags);
 void do_restart_interrupt(CPUS390XState *env);
 #ifndef CONFIG_USER_ONLY
 void s390x_tod_timer(void *opaque);
+void s390x_sie_tick(void *opaque);
 void s390x_cpu_timer(void *opaque);
 void s390_handle_wait(S390CPU *cpu);
 hwaddr s390_cpu_get_phys_addr_debug(CPUState *cpu, vaddr addr);
@@ -338,6 +339,8 @@ void cpu_inject_clock_comparator(S390CPU *cpu);
 void cpu_inject_cpu_timer(S390CPU *cpu);
 void cpu_inject_emergency_signal(S390CPU *cpu, uint16_t src_cpu_addr);
 int cpu_inject_external_call(S390CPU *cpu, uint16_t src_cpu_addr);
+void update_ckc_timer(CPUS390XState *env);
+hwaddr s390_sie_lc_addr(CPUS390XState *env, uint64_t off);
 bool s390_cpu_has_io_int(const S390CPU *cpu);
 bool s390_cpu_has_ext_int(const S390CPU *cpu);
 bool s390_cpu_has_mcck_int(const S390CPU *cpu);
@@ -381,6 +384,8 @@ hwaddr mmu_real2abs(CPUS390XState *env, hwaddr raddr);
 bool mmu_absolute_addr_valid(hwaddr addr, bool is_write);
 /* Special access mode only valid for mmu_translate() */
 #define MMU_S390_LRA        -1
+int s390_sie_gmap_translate(CPUS390XState *env, hwaddr *raddr, int rw,
+                            uint64_t *tec, int *prot);
 int mmu_translate(CPUS390XState *env, vaddr vaddr, int rw, uint64_t asc,
                   hwaddr *raddr, int *flags, uint64_t *tec);
 int mmu_translate_real(CPUS390XState *env, hwaddr raddr, int rw,

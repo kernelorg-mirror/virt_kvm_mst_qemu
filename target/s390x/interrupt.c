@@ -37,8 +37,7 @@ const char *s390x_exception_name(int excp)
 
 /* Ensure to exit the TB after this call! */
 void trigger_pgm_exception(CPUS390XState *env, uint32_t code)
-{
-    CPUState *cs = env_cpu(env);
+{    CPUState *cs = env_cpu(env);
 
     cs->exception_index = EXCP_PGM;
     env->int_pgm_code = code;

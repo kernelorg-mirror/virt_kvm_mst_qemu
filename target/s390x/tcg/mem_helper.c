@@ -961,12 +961,12 @@ inject_exc:
 #if !defined(CONFIG_USER_ONLY)
     if (exc != PGM_ADDRESSING) {
         address_space_stq_be(env_cpu(env)->as,
-                             env->psa + offsetof(LowCore, trans_exc_code),
+                             s390_sie_lc_addr(env, offsetof(LowCore, trans_exc_code)),
                              env->tlb_fill_tec, MEMTXATTRS_UNSPECIFIED, NULL);
     }
     if (exc == PGM_PAGE_TRANS) {
         address_space_stb(env_cpu(env)->as,
-                          env->psa + offsetof(LowCore, op_access_id),
+                          s390_sie_lc_addr(env, offsetof(LowCore, op_access_id)),
                           r1 << 4 | r2, MEMTXATTRS_UNSPECIFIED, NULL);
     }
 #endif
@@ -1936,6 +1936,20 @@ uint32_t HELPER(csst_parallel)(CPUS390XState *env, uint32_t r3, uint64_t a1,
     return do_csst(env, r3, a1, a2, true);
 }
 
+uint32_t HELPER(plo)(CPUS390XState *env, uint64_t r1, uint64_t a1,
+                     uint32_t r3, uint64_t a2)
+{
+    uint64_t function = env->regs[0];
+
+    if (function >= 0x100 && function <= 0x1ff) {
+        /* PLO Test Bit: report "not supported" for all test bits */
+        return 3;
+    }
+
+    /* the classic locked-operation forms are not implemented */
+    tcg_s390_program_interrupt(env, PGM_OPERATION, GETPC());
+}
+
 #if !defined(CONFIG_USER_ONLY)
 void HELPER(lctlg)(CPUS390XState *env, uint32_t r1, uint64_t a2, uint32_t r3)
 {
@@ -2476,9 +2490,11 @@ uint32_t HELPER(crdte)(CPUS390XState *env, uint32_t r1idx, uint64_t old,
 {
     CPUState *cs = env_cpu(env);
     uintptr_t ra = GETPC();
+    uint64_t tec;
     hwaddr eaddr;
     uint64_t entry;
     int dt = (des >> 2) & 7;
+    int exc;
 
     /*
      * The designated table type is bits 2-4 of the designation:
@@ -2504,6 +2520,27 @@ uint32_t HELPER(crdte)(CPUS390XState *env, uint32_t r1idx, uint64_t old,
         break;
     default:
         tcg_s390_program_interrupt(env, PGM_SPECIFICATION, ra);
+    }
+
+    if (env->sie_active) {
+        /*
+         * The table lives in guest memory: translate once and keep
+         * the intra-page offset, which the gmap translation yields
+         * only for the page frame.  The frame must be writable for
+         * the replace; check that up front so a read-only table
+         * page fails before the compare.
+         */
+        hwaddr gaddr = eaddr & TARGET_PAGE_MASK;
+        hwaddr off = eaddr & ~TARGET_PAGE_MASK;
+        int prot = -1;
+
+        exc = s390_sie_gmap_translate(env, &gaddr, MMU_DATA_STORE, &tec,
+                                       &prot);
+        if (exc) {
+            cpu_restore_state(cs, ra);
+            s390_sie_exit_fault(env, exc, tec);
+        }
+        eaddr = gaddr + off;
     }
 
     entry = address_space_ldq_be(cs->as, eaddr, MEMTXATTRS_UNSPECIFIED,
@@ -2533,14 +2570,29 @@ uint64_t HELPER(lra)(CPUS390XState *env, uint64_t r1, uint64_t addr)
 {
     uint64_t asc = env->psw.mask & PSW_MASK_ASC;
     uint64_t ret, tec;
+    uintptr_t ra = GETPC();
     int flags, exc, cc;
 
     /* XXX incomplete - has more corner cases */
     if (!(env->psw.mask & PSW_MASK_64) && (addr >> 32)) {
-        tcg_s390_program_interrupt(env, PGM_SPECIAL_OP, GETPC());
+        tcg_s390_program_interrupt(env, PGM_SPECIAL_OP, ra);
     }
 
+    env->sie_gmap_fault_code = 0;
     exc = mmu_translate(env, addr, MMU_S390_LRA, asc, &ret, &flags, &tec);
+    /*
+     * While SIE is emulated, a gmap miss while the walk read the L2
+     * page tables is a host fault: exit the SIE so the L1 populates
+     * the gmap and retries, instead of reporting a guest exception.
+     */
+    if (env->sie_active && env->sie_gmap_fault_code && exc) {
+        int host_excp = env->sie_gmap_fault_code;
+        uint64_t host_tec = env->sie_gmap_fault_tec;
+
+        env->sie_gmap_fault_code = 0;
+        cpu_restore_state(env_cpu(env), ra);
+        s390_sie_exit_fault(env, host_excp, host_tec);
+    }
     if (exc) {
         cc = 3;
         ret = (r1 & 0xFFFFFFFF00000000ULL) | exc | 0x80000000;

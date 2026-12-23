@@ -56,7 +56,7 @@ G_NORETURN void tcg_s390_data_exception(CPUS390XState *env, uint32_t dxc,
 #if !defined(CONFIG_USER_ONLY)
     /* Store the DXC into the lowcore */
     address_space_stl_be(env_cpu(env)->as,
-                         env->psa + offsetof(LowCore, data_exc_code), dxc,
+                         s390_sie_lc_addr(env, offsetof(LowCore, data_exc_code)), dxc,
                          MEMTXATTRS_UNSPECIFIED, NULL);
 #endif
 
@@ -74,7 +74,7 @@ G_NORETURN void tcg_s390_vector_exception(CPUS390XState *env, uint32_t vxc,
 #if !defined(CONFIG_USER_ONLY)
     /* Always store the VXC into the lowcore, without AFP it is undefined */
     address_space_stl_be(env_cpu(env)->as,
-                         env->psa + offsetof(LowCore, data_exc_code), vxc,
+                         s390_sie_lc_addr(env, offsetof(LowCore, data_exc_code)), vxc,
                          MEMTXATTRS_UNSPECIFIED, NULL);
 #endif
 
@@ -160,6 +160,7 @@ bool s390_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
 
     vaddr = address;
 
+    env->sie_gmap_fault_code = 0;
     if (mmu_idx < MMU_REAL_IDX) {
         asc = cpu_mmu_idx_to_asc(mmu_idx);
         /* 31-Bit mode */
@@ -179,6 +180,57 @@ bool s390_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
 
     env->tlb_fill_exc = excp;
     env->tlb_fill_tec = tec;
+
+    /*
+     * A gmap miss while the DAT walk read the L2 page tables is a
+     * host fault, not a guest exception: read_table_entry() recorded
+     * it, because it cannot exit the SIE itself.  Exit here so the
+     * L1 populates the gmap and retries, like hardware does.
+     */
+    if (env->sie_active && env->sie_gmap_fault_code && excp) {
+        int host_excp = env->sie_gmap_fault_code;
+        uint64_t host_tec = env->sie_gmap_fault_tec;
+
+        env->sie_gmap_fault_code = 0;
+        if (probe) {
+            return false;
+        }
+        cpu_restore_state(cs, retaddr);
+        s390_sie_exit_fault(env, host_excp, host_tec);
+    }
+
+    /*
+     * While SIE is emulated, the guest absolute address produced above
+     * goes through the L1 gmap shadow tables; a fault there is a host
+     * fault and exits the SIE.
+     */
+    if (env->sie_active && !excp) {
+        int gprot = -1;    /* all permissions until the walk says */
+
+        excp = s390_sie_gmap_translate(env, &raddr, access_type, &tec,
+                                       &gprot);
+        env->tlb_fill_exc = excp;
+        env->tlb_fill_tec = tec;
+        if (!excp) {
+            /* the gmap permissions restrict the guest TLB entry */
+            prot &= gprot;
+        }
+        if (excp) {
+            if (probe) {
+                return false;
+            }
+            /*
+             * The SIE exit below stores the L2 PSW to the SCB; the L1
+             * fixes the gmap fault and re-enters the SIE at that PSW.
+             * Unwind to the faulting instruction first - mid-block,
+             * env->psw.addr still holds the start of the TB, so
+             * without this the whole block would re-execute and run
+             * its side effects (e.g. stack pushes) twice.
+             */
+            cpu_restore_state(cs, retaddr);
+            s390_sie_exit_fault(env, excp, tec);
+        }
+    }
 
     if (!excp) {
         qemu_log_mask(CPU_LOG_MMU,
@@ -298,7 +350,6 @@ static void do_svc_interrupt(CPUS390XState *env)
 {
     uint64_t mask, addr;
     LowCore *lowcore;
-
     lowcore = cpu_map_lowcore(env);
 
     lowcore->svc_code = cpu_to_be16(env->int_svc_code);
@@ -599,6 +650,13 @@ bool s390_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
                the parent EXECUTE insn.  */
             return false;
         }
+        if (env->sie_active) {
+            /*
+             * L2 is running; interrupts L0 queued for L1 must first
+             * cause a SIE exit, then they are delivered to L1 below.
+             */
+            s390_sie_maybe_exit(env);
+        }
         if (s390_cpu_has_int(cpu)) {
             s390_cpu_do_interrupt(cs);
             return true;
@@ -628,9 +686,9 @@ void monitor_event(CPUS390XState *env,
     AddressSpace *as = env_cpu(env)->as;
 
     /* Store the Monitor Code and the Monitor Class Number into the lowcore */
-    address_space_stq_be(as, env->psa + offsetof(LowCore, monitor_code),
+    address_space_stq_be(as, s390_sie_lc_addr(env, offsetof(LowCore, monitor_code)),
                          monitor_code, attrs, NULL);
-    address_space_stw_be(as, env->psa + offsetof(LowCore, mon_class_num),
+    address_space_stw_be(as, s390_sie_lc_addr(env, offsetof(LowCore, mon_class_num)),
                          monitor_class, attrs, NULL);
 
     tcg_s390_program_interrupt(env, PGM_MONITOR, ra);

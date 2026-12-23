@@ -346,6 +346,18 @@ static TCGTBCPUState s390x_get_tb_cpu_state(CPUState *cs)
     if (env->cregs[0] & CR0_VECTOR) {
         flags |= FLAG_MASK_VECTOR;
     }
+#ifndef CONFIG_USER_ONLY
+    if (env->sie_active) {
+        /*
+         * While SIE is emulated the L2 shares the code cache with the
+         * L1, and the L2's CR1 (and so its address space) is not part
+         * of the TB flags: without a marker, TBs translated for the L1
+         * (for example its real-mode boot code) would be reused for
+         * the L2 at the same guest address.
+         */
+        flags |= FLAG_MASK_SIE;
+    }
+#endif
 
     return (TCGTBCPUState){
         .pc = env->psw.addr,

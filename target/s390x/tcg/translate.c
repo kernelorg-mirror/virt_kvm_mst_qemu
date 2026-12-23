@@ -343,6 +343,20 @@ static void update_psw_addr(DisasContext *s)
     tcg_gen_movi_i64(psw_addr, s->base.pc_next);
 }
 
+/*
+ * Like update_psw_addr() but for the SIE intercept checks: the guest
+ * PSW must be reported PAST the intercepted instruction, as real SIE
+ * hardware does - L1's KVM rewinds it with kvm_s390_retry_instr()
+ * when it wants the instruction re-executed.  s->pc_tmp is the next
+ * instruction address at the time the check helper is emitted.
+ */
+#ifndef CONFIG_USER_ONLY
+static void update_psw_addr_sie(DisasContext *s)
+{
+    tcg_gen_movi_i64(psw_addr, s->pc_tmp);
+}
+#endif
+
 static void per_branch(DisasContext *s, TCGv_i64 dest)
 {
 #ifndef CONFIG_USER_ONLY
@@ -2230,6 +2244,12 @@ static DisasJumpType op_diag(DisasContext *s, DisasOps *o)
     TCGv_i32 r3 = tcg_constant_i32(get_field(s, r3));
     TCGv_i32 func_code = tcg_constant_i32(get_field(s, i2));
 
+    /* diagnose calls must not reach the L0 hypervisor while in SIE */
+    update_psw_addr_sie(s);
+    gen_helper_sie_check(tcg_env,
+                         tcg_constant_i32(0x8300 | (get_field(s, r1) << 4) |
+                                          get_field(s, r3)),
+                         tcg_constant_i64(s->fields.raw_insn));
     gen_helper_diag(tcg_env, r1, r3, func_code);
     return DISAS_NEXT;
 }
@@ -2521,6 +2541,16 @@ static DisasJumpType op_ipm(DisasContext *s, DisasOps *o)
 #ifndef CONFIG_USER_ONLY
 static DisasJumpType op_pfmf(DisasContext *s, DisasOps *o)
 {
+    /*
+     * Hardware SIE intercepts PFMF: the L1's KVM owns the storage key
+     * machinery (it lazily enables skey handling for the guest, which
+     * resets all keys, and its ISKE/SSKE readback must agree with what
+     * PFMF sets).  Interpreting it here would let the guest set keys
+     * behind the kernel's back.
+     */
+    update_psw_addr_sie(s);
+    gen_helper_sie_check(tcg_env, tcg_constant_i32(0xb9af),
+                         tcg_constant_i64(s->fields.raw_insn));
     gen_helper_pfmf(cc_op, tcg_env, regs[get_field(s, r1)], o->in2);
     set_cc_static(s);
     return DISAS_NEXT;
@@ -2582,6 +2612,14 @@ static DisasJumpType op_ipte(DisasContext *s, DisasOps *o)
 
 static DisasJumpType op_iske(DisasContext *s, DisasOps *o)
 {
+    /*
+     * Hardware SIE intercepts storage key instructions: the L1's KVM
+     * implements the guest-visible semantics (DAT-conditionals, the
+     * MB4 multi-block mode of SSKE with its second-operand update).
+     */
+    update_psw_addr_sie(s);
+    gen_helper_sie_check(tcg_env, tcg_constant_i32(0xb229),
+                         tcg_constant_i64(s->fields.raw_insn));
     gen_helper_iske(o->out, tcg_env, o->in2);
     return DISAS_NEXT;
 }
@@ -3605,6 +3643,16 @@ static DisasJumpType op_popcnt(DisasContext *s, DisasOps *o)
     return DISAS_NEXT;
 }
 
+static DisasJumpType op_plo(DisasContext *s, DisasOps *o)
+{
+    TCGv_i64 addr2 = get_address(s, 0, get_field(s, b4), get_field(s, d4));
+    TCGv_i32 r3 = tcg_constant_i32(get_field(s, r3));
+
+    gen_helper_plo(cc_op, tcg_env, o->in1, o->in2, r3, addr2);
+    set_cc_static(s);
+    return DISAS_NEXT;
+}
+
 #ifndef CONFIG_USER_ONLY
 static DisasJumpType op_ptlb(DisasContext *s, DisasOps *o)
 {
@@ -3790,6 +3838,10 @@ static DisasJumpType op_rll64(DisasContext *s, DisasOps *o)
 #ifndef CONFIG_USER_ONLY
 static DisasJumpType op_rrbe(DisasContext *s, DisasOps *o)
 {
+    /* intercepted under SIE, see op_iske */
+    update_psw_addr_sie(s);
+    gen_helper_sie_check(tcg_env, tcg_constant_i32(0xb22a),
+                         tcg_constant_i64(s->fields.raw_insn));
     gen_helper_rrbe(cc_op, tcg_env, o->in2);
     set_cc_static(s);
     return DISAS_NEXT;
@@ -3893,6 +3945,12 @@ static DisasJumpType op_sigp(DisasContext *s, DisasOps *o)
     TCGv_i32 r1 = tcg_constant_i32(get_field(s, r1));
     TCGv_i32 r3 = tcg_constant_i32(get_field(s, r3));
 
+    /* SIGP must signal L2 CPUs, not L1 ones */
+    update_psw_addr_sie(s);
+    gen_helper_sie_check(tcg_env,
+                         tcg_constant_i32(0xae00 | (get_field(s, r1) << 4) |
+                                          get_field(s, r3)),
+                         tcg_constant_i64(s->fields.raw_insn));
     gen_helper_sigp(cc_op, tcg_env, o->in2, r1, r3);
     set_cc_static(s);
     return DISAS_NEXT;
@@ -4071,6 +4129,10 @@ static DisasJumpType op_spka(DisasContext *s, DisasOps *o)
 
 static DisasJumpType op_sske(DisasContext *s, DisasOps *o)
 {
+    /* intercepted under SIE, see op_iske */
+    update_psw_addr_sie(s);
+    gen_helper_sie_check(tcg_env, tcg_constant_i32(0xb22b),
+                         tcg_constant_i64(s->fields.raw_insn));
     gen_helper_sske(tcg_env, o->in1, o->in2);
     return DISAS_NEXT;
 }
@@ -4141,6 +4203,9 @@ static DisasJumpType op_stcke(DisasContext *s, DisasOps *o)
 #ifndef CONFIG_USER_ONLY
 static DisasJumpType op_sck(DisasContext *s, DisasOps *o)
 {
+    update_psw_addr_sie(s);
+    gen_helper_sie_check(tcg_env, tcg_constant_i32(0xb204),
+                         tcg_constant_i64(s->fields.raw_insn));
     gen_helper_sck(cc_op, tcg_env, o->in2);
     set_cc_static(s);
     return DISAS_NEXT;
@@ -4184,6 +4249,9 @@ static DisasJumpType op_stctl(DisasContext *s, DisasOps *o)
 
 static DisasJumpType op_stidp(DisasContext *s, DisasOps *o)
 {
+    update_psw_addr_sie(s);
+    gen_helper_sie_check(tcg_env, tcg_constant_i32(0xb202),
+                         tcg_constant_i64(s->fields.raw_insn));
     tcg_gen_ld_i64(o->out, tcg_env, offsetof(CPUS390XState, cpuid));
     return DISAS_NEXT;
 }
@@ -4196,6 +4264,11 @@ static DisasJumpType op_spt(DisasContext *s, DisasOps *o)
 
 static DisasJumpType op_stfl(DisasContext *s, DisasOps *o)
 {
+    /*
+     * Hardware SIE interprets stfl/stfle for the L2 against the
+     * facility list the L1 provides in the state description, so do
+     * not exit the SIE with an instruction intercept here.
+     */
     gen_helper_stfl(tcg_env);
     return DISAS_NEXT;
 }
@@ -4208,6 +4281,9 @@ static DisasJumpType op_stpt(DisasContext *s, DisasOps *o)
 
 static DisasJumpType op_stsi(DisasContext *s, DisasOps *o)
 {
+    update_psw_addr_sie(s);
+    gen_helper_sie_check(tcg_env, tcg_constant_i32(0xb27d),
+                         tcg_constant_i64(s->fields.raw_insn));
     gen_helper_stsi(cc_op, tcg_env, o->in2, regs[0], regs[1]);
     set_cc_static(s);
     return DISAS_NEXT;
@@ -4215,8 +4291,35 @@ static DisasJumpType op_stsi(DisasContext *s, DisasOps *o)
 
 static DisasJumpType op_spx(DisasContext *s, DisasOps *o)
 {
+    /*
+     * Hardware SIE intercepts SET PREFIX for the guest: the L1
+     * must update the prefix in the state description (and flush
+     * translations), since the emulator caches the guest lowcore
+     * per prefix page at SIE entry.  Executing it in place here
+     * would desynchronize env->psa from the state description and
+     * leave the cached lowcore pages stale.
+     */
+    update_psw_addr_sie(s);
+    gen_helper_sie_check(tcg_env, tcg_constant_i32(0xb210),
+                         tcg_constant_i64(s->fields.raw_insn));
     gen_helper_spx(tcg_env, o->in2);
     return DISAS_NEXT;
+}
+
+static DisasJumpType op_sie(DisasContext *s, DisasOps *o)
+{
+    /*
+     * The L1 PSW saved for the SIE exits must be past the SIE
+     * instruction, like real hardware leaves it when SIE completes;
+     * the exits resume there (at .Lsie_leave), so the L1's KVM run
+     * loop re-runs vcpu_post_run() and dispatches the intercept.
+     * Resuming AT the SIE would re-enter the guest directly and
+     * silently swallow the intercept.
+     */
+    update_psw_addr_sie(s);
+    update_cc_op(s);
+    gen_helper_sie(tcg_env, o->in2, tcg_constant_i64(s->fields.raw_insn));
+    return DISAS_NORETURN;
 }
 
 static DisasJumpType op_xsch(DisasContext *s, DisasOps *o)
@@ -6322,6 +6425,49 @@ static DisasJumpType translate_one(CPUS390XState *env, DisasContext *s)
     }
 
     /* Implement the instruction.  */
+#ifndef CONFIG_USER_ONLY
+    /*
+     * While emulating SIE, I/O instructions must not be interpreted
+     * against the L0 channel subsystem; exit the SIE with an instruction
+     * intercept so L1 handles them instead.
+     */
+    if (insn->flags & IF_IO) {
+        /*
+         * The IPA hardware reports in an instruction intercept is
+         * instruction bits 0-15: the opcode pair for most formats,
+         * with the R1/R3 register fields of DIAGNOISE and of the
+         * six-byte zPCI formats (SIC, PCISTB, MPCIFC, STPCIFC) in
+         * the low byte.  Taking it from the raw instruction gives
+         * all of those at once; the diagnose code and the zPCI
+         * sub-opcodes go to the IPB via the raw-insn shift below.
+         */
+        uint32_t ipa = s->fields.raw_insn >> 48;
+
+        /*
+         * Hardware SIE interprets the clock instructions against the
+         * guest TOD instead of intercepting them as I/O instructions;
+         * QEMU's helpers read the (monotonic) virtual clock, which is
+         * good enough for measuring deltas.
+         */
+        switch (ipa) {
+        case 0xb205: /* stck */
+        case 0xb206: /* sckc */
+        case 0xb207: /* stckc */
+        case 0xb208: /* spt */
+        case 0xb209: /* stpt */
+        case 0xb278: /* stcke */
+        case 0xb27c: /* stckf */
+            break;
+        case 0xb93c: /* ppno: plain compute, the L1 kernel has no
+                       * handler for a resulting interception */
+            break;
+        default:
+            update_psw_addr_sie(s);
+            gen_helper_sie_check(tcg_env, tcg_constant_i32(ipa),
+                                 tcg_constant_i64(s->fields.raw_insn));
+        }
+    }
+#endif
     if (insn->help_in1) {
         insn->help_in1(s, &o);
     }

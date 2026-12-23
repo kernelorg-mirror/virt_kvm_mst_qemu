@@ -33,6 +33,7 @@
 #include "exec/target_page.h"
 #include "qapi/error.h"
 #include "tcg_s390x.h"
+#include "system/address-spaces.h"
 #include "s390-tod.h"
 
 #if !defined(CONFIG_USER_ONLY)
@@ -99,6 +100,10 @@ uint64_t HELPER(stck)(CPUS390XState *env)
     S390TOD tod;
 
     tdc->get(td, &tod, &error_abort);
+    /* while SIE is emulated, the guest TOD carries the SCB epoch */
+    if (env->sie_active) {
+        tod.low += env->sie_tod_delta;
+    }
     return tod.low;
 #endif
 }
@@ -204,10 +209,17 @@ void HELPER(spx)(CPUS390XState *env, uint64_t a1)
     }
 }
 
-static void update_ckc_timer(CPUS390XState *env)
+void update_ckc_timer(CPUS390XState *env)
 {
     S390TODState *td = s390_get_todstate();
+    /* while SIE is emulated, the L2 clock comparator lives in
+     * L2 TOD (host TOD + the SCB epoch) */
+    uint64_t td_base = td->base.low;
     uint64_t time;
+
+    if (env->sie_active) {
+        td_base += env->sie_tod_delta;
+    }
 
     /* stop the timer and remove pending CKC IRQs */
     timer_del(env->tod_timer);
@@ -219,11 +231,11 @@ static void update_ckc_timer(CPUS390XState *env)
         return;
     }
 
-    if (env->ckc < td->base.low) {
+    if (env->ckc < td_base) {
         time = 0;
     } else {
         /* difference between origins */
-        time = env->ckc - td->base.low;
+        time = env->ckc - td_base;
 
         /* nanoseconds */
         time = tod2time(time);
@@ -717,12 +729,66 @@ static void prepare_stfl(void)
 }
 
 #ifndef CONFIG_USER_ONLY
+/*
+ * While SIE is emulated, stfl/stfle must not report the L0 facility
+ * list: like hardware SIE, which interprets them against the facility
+ * list the L1 provides via the state description, read that list (the
+ * L1 kernel points SCB+0x1a0 at its guest model facility list).
+ */
+static void prepare_stfl_sie(CPUS390XState *env)
+{
+    CPUState *cs = env_cpu(env);
+    uint32_t fac = address_space_ldl_be(cs->as, env->sie_scb_addr + 0x1a0,
+                                        MEMTXATTRS_UNSPECIFIED, NULL);
+    int i;
+
+    memset(stfl_bytes, 0, sizeof(stfl_bytes));
+    used_stfl_bytes = 0;
+    /*
+     * Bits 0-1 of the pointer carry the list format (2 = FLCB2 with a
+     * length byte at offset 7); the L1's KVM uses format 0 with a
+     * plain page-aligned origin.
+     */
+    if ((fac & 3) == 2) {
+        uint64_t hdr = address_space_ldq_be(cs->as, fac & ~3ULL,
+                                            MEMTXATTRS_UNSPECIFIED, NULL);
+        unsigned int dwords = (hdr >> 56) & 0xff;
+
+        if (dwords > sizeof(stfl_bytes) / 8) {
+            dwords = sizeof(stfl_bytes) / 8;
+        }
+        address_space_read(cs->as, (fac & ~3ULL) + 8, MEMTXATTRS_UNSPECIFIED,
+                           stfl_bytes, dwords * 8);
+    } else if (fac) {
+        address_space_read(cs->as, fac & ~3ULL, MEMTXATTRS_UNSPECIFIED,
+                           stfl_bytes, sizeof(stfl_bytes));
+    }
+    for (i = 0; i < sizeof(stfl_bytes); i++) {
+        if (stfl_bytes[i]) {
+            used_stfl_bytes = i + 1;
+        }
+    }
+}
+#endif
+
+static void prepare_stfl_maybe_sie(CPUS390XState *env)
+{
+#ifndef CONFIG_USER_ONLY
+    if (env->sie_active) {
+        prepare_stfl_sie(env);
+        return;
+    }
+#endif
+    prepare_stfl();
+}
+
+#ifndef CONFIG_USER_ONLY
 void HELPER(stfl)(CPUS390XState *env)
 {
     LowCore *lowcore;
 
     lowcore = cpu_map_lowcore(env);
-    prepare_stfl();
+    prepare_stfl_maybe_sie(env);
     memcpy(&lowcore->stfl_fac_list, stfl_bytes, sizeof(lowcore->stfl_fac_list));
     cpu_unmap_lowcore(env, lowcore);
 }
@@ -741,7 +807,7 @@ uint32_t HELPER(stfle)(CPUS390XState *env, uint64_t addr)
         tcg_s390_program_interrupt(env, PGM_SPECIFICATION, ra);
     }
 
-    prepare_stfl();
+    prepare_stfl_maybe_sie(env);
     max_bytes = ROUND_UP(used_stfl_bytes, 8);
 
     /*

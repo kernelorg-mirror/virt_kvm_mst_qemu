@@ -115,6 +115,42 @@ typedef struct CPUArchState {
     int tlb_fill_exc;        /* exception number seen during tlb_fill */
 #endif
 
+#if !defined(CONFIG_USER_ONLY)
+    /*
+     * SIE emulation state (TCG only).  While sie_active, the arch state
+     * above belongs to the L2 guest; the L1 state swapped out on SIE
+     * entry is kept here and written back on the SIE exit.
+     */
+    bool sie_active;
+    bool sie_gmap_walk;      /* gmap walk in progress: table entries are
+                              * in L1 memory, i.e. L0 absolute */
+    int sie_gmap_fault_code; /* pending host fault from an L2 page-table
+                              * read that missed the gmap */
+    uint64_t sie_gmap_fault_tec;
+    uint64_t sie_scb_addr;   /* L0 guest absolute address of the SCB */
+    uint64_t sie_psw_mask;   /* L1 PSW (with CC folded in) */
+    uint64_t sie_psw_addr;
+    uint64_t sie_r14;        /* the L1 %r14/%r15: the SIE instruction
+                              * swaps them with the SCB gg14/gg15, so
+                              * the L2's %r14/%r15 live in env->regs
+                              * while SIE is active */
+    uint64_t sie_r15;
+    int64_t sie_tod_delta;   /* the L2 TOD clock offset from the SCB
+                              * epoch control: the L2 TOD = host TOD
+                              * + delta, applied at the TOD reads and
+                              * the CKC comparisons */
+    int64_t sie_tod_delta_l1; /* the L1's own delta (0 at nesting
+                              * depth 1), restored at the SIE exit */
+    uint64_t sie_cregs[16];
+    uint64_t sie_psa;
+    uint64_t sie_ckc;
+    uint64_t sie_cputm;
+    uint64_t sie_tick_deadline;   /* virtual ns when the SIE tick fires */
+    uint32_t sie_todpr;
+    uint64_t sie_gbea;
+    uint64_t sie_lowcore_abs[2]; /* L0 abs of the L2 prefix pages */
+#endif
+
     /* Fields up to this point are cleared by a CPU reset */
     struct {} end_reset_fields;
 
@@ -129,6 +165,7 @@ typedef struct CPUArchState {
 #endif
 
     QEMUTimer *tod_timer;
+    QEMUTimer *sie_tick_timer;   /* periodic SIE break, like a host tick */
 
     QEMUTimer *cpu_timer;
 
@@ -325,6 +362,7 @@ extern const VMStateDescription vmstate_s390_cpu;
 /* tb flags */
 
 #define FLAG_MASK_PSW_SHIFT             31
+#define FLAG_MASK_SIE                   0x00000010u
 #define FLAG_MASK_32                    0x00000001u
 #define FLAG_MASK_64                    0x00000002u
 #define FLAG_MASK_AFP                   0x00000004u
