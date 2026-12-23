@@ -2519,6 +2519,41 @@ static DisasJumpType op_ipm(DisasContext *s, DisasOps *o)
 }
 
 #ifndef CONFIG_USER_ONLY
+static DisasJumpType op_pfmf(DisasContext *s, DisasOps *o)
+{
+    gen_helper_pfmf(cc_op, tcg_env, regs[get_field(s, r1)], o->in2);
+    set_cc_static(s);
+    return DISAS_NEXT;
+}
+
+static DisasJumpType op_crdte(DisasContext *s, DisasOps *o)
+{
+    TCGv_i32 r1 = tcg_constant_i32(get_field(s, r1));
+    TCGv_i32 m4 = tcg_constant_i32(get_field(s, m4));
+    TCGv_i64 t1, t2, t3, t4;
+
+    /* the register operands are even/odd pairs */
+    if (get_field(s, r1) & 1 || get_field(s, r2) & 1) {
+        gen_program_exception(s, PGM_SPECIFICATION);
+        return DISAS_NORETURN;
+    }
+    t1 = tcg_temp_new_i64();
+    t2 = tcg_temp_new_i64();
+    t3 = tcg_temp_new_i64();
+    t4 = tcg_temp_new_i64();
+    tcg_gen_ld_i64(t1, tcg_env,
+                   offsetof(CPUS390XState, regs[get_field(s, r1)]));
+    tcg_gen_ld_i64(t2, tcg_env,
+                   offsetof(CPUS390XState, regs[get_field(s, r1) + 1]));
+    tcg_gen_ld_i64(t3, tcg_env,
+                   offsetof(CPUS390XState, regs[get_field(s, r2)]));
+    tcg_gen_ld_i64(t4, tcg_env,
+                   offsetof(CPUS390XState, regs[get_field(s, r2) + 1]));
+    gen_helper_crdte(cc_op, tcg_env, r1, t1, t2, t3, t4, m4);
+    set_cc_static(s);
+    return DISAS_NEXT;
+}
+
 static DisasJumpType op_idte(DisasContext *s, DisasOps *o)
 {
     TCGv_i32 m4;

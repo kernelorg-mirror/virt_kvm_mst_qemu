@@ -958,6 +958,12 @@ static uint16_t qemu_MAX[] = {
     S390_FEAT_PCKMO_AES_128,
     S390_FEAT_PCKMO_AES_192,
     S390_FEAT_PCKMO_AES_256,
+    /* TCG implements the enhanced-DAT and guarded-storage facilities
+     * (large-page DAT translation, guarded-storage instructions), so
+     * guests of nested KVM under TCG can use them too */
+    S390_FEAT_EDAT,
+    S390_FEAT_EDAT_2,
+    S390_FEAT_GUARDED_STORAGE,
 };
 
 /****** END FEATURE DEFS ******/

@@ -1345,6 +1345,9 @@
     F(0xb229, ISKE,    RRE,   Z,   0, r2_o, new, r1_8, iske, 0, IF_PRIV)
 /* INVALIDATE DAT TABLE ENTRY */
     F(0xb98e, IPDE,    RRF_b, Z,   r1_o, r2_o, 0, 0, idte, 0, IF_PRIV)
+    F(0xb98f, CRDTE,   RRF_c, Z,   r1_o, r2_o, 0, 0, crdte, 0, IF_PRIV)
+    /* perform frame management function (must stay sorted by opcode) */
+    F(0xb9af, PFMF,    RRE,   Z,   0, r2_o, 0, 0, pfmf, 0, IF_PRIV)
 /* INVALIDATE PAGE TABLE ENTRY */
     F(0xb221, IPTE,    RRF_a, Z,   r1_o, r2_o, 0, 0, ipte, 0, IF_PRIV)
 /* LOAD CONTROL */

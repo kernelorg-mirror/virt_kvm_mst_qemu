@@ -2383,6 +2383,146 @@ void HELPER(ptlb)(CPUS390XState *env)
 }
 
 /* flush global tlb */
+#ifndef CONFIG_USER_ONLY
+/*
+ * Perform Frame Management Function (PFMF).
+ *
+ * R1: bits 46 = set key, 47 = clear frame, 49-51 = frame size code
+ * (0 = 4K, 1 = 1M, 2 = 2G), 56-63 = storage key.  R2: real address
+ * of the frame.  Under SIE the guest address goes through the gmap.
+ */
+uint32_t HELPER(pfmf)(CPUS390XState *env, uint64_t r1, uint64_t r2)
+{
+    CPUState *cs = env_cpu(env);
+    uintptr_t ra = GETPC();
+    static S390SKeysState *ss;
+    static S390SKeysClass *skeyclass;
+    /* R1 bit fields per POP: sk = bit 46, cf = bit 47, fsc = bits 49-51,
+     * key = bits 56-63, all numbered from the left, i.e. bits 17, 16,
+     * 14-12 and 7-0 of the register value.
+     */
+    bool setkey = (r1 >> 17) & 1;
+    bool clear = (r1 >> 16) & 1;
+    uint32_t fsc = (r1 >> 12) & 7;
+    uint8_t key = r1 & 0xff;
+    uint64_t len;
+    hwaddr addr;
+
+    switch (fsc) {
+    case 0: /* 4K */
+        len = 4096;
+        break;
+    case 1: /* 1M */
+        len = 1024 * 1024;
+        break;
+    case 2: /* 2G */
+        len = 2048UL * 1024 * 1024;
+        break;
+    default:
+        tcg_s390_program_interrupt(env, PGM_SPECIFICATION, ra);
+    }
+    if (!setkey && !clear) {
+        return 0;
+    }
+    if (r2 & (len - 1)) {
+        tcg_s390_program_interrupt(env, PGM_SPECIFICATION, ra);
+    }
+
+    /*
+     * Only a 4K frame specifies a real address; 1M and 2G frames
+     * specify an absolute address and are not prefixed (POP and the
+     * L1 kernel's KVM emulation agree on this).
+     */
+    if (fsc == 0) {
+        /* low-address protection applies to the real address; the
+         * protected ranges are the first 512 bytes of pages 0 and 1 */
+        if (clear && (r2 <= 511 || (r2 >= 4096 && r2 <= 4607)) &&
+            (env->cregs[0] & CR0_LOWPROT)) {
+            /* LAP sets bit 56 of the TEID */
+            env->tlb_fill_exc = PGM_PROTECTION;
+            env->tlb_fill_tec = (r2 & TARGET_PAGE_MASK) | 0x80;
+            tcg_s390_program_interrupt(env, PGM_PROTECTION, ra);
+        }
+        addr = mmu_real2abs(env, r2);
+    } else {
+        addr = r2;
+    }
+
+    if (unlikely(!ss)) {
+        ss = s390_get_skeys_device();
+        skeyclass = S390_SKEYS_GET_CLASS(ss);
+        if (skeyclass->enable_skeys && !skeyclass->enable_skeys(ss)) {
+            tlb_flush_all_cpus_synced(cs);
+        }
+    }
+
+    if (!mmu_absolute_addr_valid(addr, clear)) {
+        tcg_s390_program_interrupt(env, PGM_ADDRESSING, ra);
+    }
+    if (clear) {
+        address_space_set(cs->as, addr, 0, len, MEMTXATTRS_UNSPECIFIED);
+    }
+    if (setkey) {
+        s390_skeys_set(ss, addr / TARGET_PAGE_SIZE, len / TARGET_PAGE_SIZE,
+                       &key);
+    }
+
+    return 0;
+}
+
+uint32_t HELPER(crdte)(CPUS390XState *env, uint32_t r1idx, uint64_t old,
+                       uint64_t new, uint64_t des, uint64_t addr,
+                       uint32_t m4)
+{
+    CPUState *cs = env_cpu(env);
+    uintptr_t ra = GETPC();
+    hwaddr eaddr;
+    uint64_t entry;
+    int dt = (des >> 2) & 7;
+
+    /*
+     * The designated table type is bits 2-4 of the designation:
+     * 0 = page, 4 = segment, 5 = region-3, 6 = region-2, 7 =
+     * region-1 (the kernel's CRDTE_DTT_* constants).  A segment
+     * table origin is 2K aligned, the others 4K.
+     */
+    switch (dt) {
+    case 0: /* page table */
+        eaddr = (des & ~0xfffull) + VADDR_PAGE_TX(addr) * 8;
+        break;
+    case 4: /* segment table */
+        eaddr = (des & ~0x7ffull) + VADDR_SEGMENT_TX(addr) * 8;
+        break;
+    case 5: /* region-3 table */
+        eaddr = (des & ~0xfffull) + VADDR_REGION3_TX(addr) * 8;
+        break;
+    case 6: /* region-2 table */
+        eaddr = (des & ~0xfffull) + VADDR_REGION2_TX(addr) * 8;
+        break;
+    case 7: /* region-1 table */
+        eaddr = (des & ~0xfffull) + VADDR_REGION1_TX(addr) * 8;
+        break;
+    default:
+        tcg_s390_program_interrupt(env, PGM_SPECIFICATION, ra);
+    }
+
+    entry = address_space_ldq_be(cs->as, eaddr, MEMTXATTRS_UNSPECIFIED,
+                                 NULL);
+    if (entry != old) {
+        /* mismatch: return the current entry in the even register */
+        env->regs[r1idx] = entry;
+        return 1;
+    }
+
+    address_space_stq_be(cs->as, eaddr, new, MEMTXATTRS_UNSPECIFIED, NULL);
+
+    /* the replaced entry may have mapped guest memory: purge */
+    tlb_flush(cs);
+
+    return 0;
+}
+#endif
+
 void HELPER(purge)(CPUS390XState *env)
 {
     tlb_flush_all_cpus_synced(env_cpu(env));
