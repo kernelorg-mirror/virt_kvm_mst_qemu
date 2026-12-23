@@ -479,6 +479,7 @@ static void cap_nested_kvm_hv_apply(SpaprMachineState *spapr,
             error_setg(errp, "TCG does not support nested-HV with SMT");
             error_append_hint(errp, "Try appending -machine cap-nested-hv=off "
                                     "or use threads=1 with -smp\n");
+            return;
         }
         if (spapr_nested_api(spapr) &&
             spapr_nested_api(spapr) != NESTED_API_KVM_HV) {
