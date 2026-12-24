@@ -960,6 +960,21 @@ static uint16_t qemu_MAX[] = {
     S390_FEAT_PCKMO_AES_256,
     /* TCG emulates SIE, so nested KVM can work under TCG */
     S390_FEAT_SIE_F2,
+    /*
+     * The SIE emulation drives the zPCI interpretive machinery far
+     * enough for an L1 kernel to pass zPCI devices through to its
+     * guests: the gisa (adapter interruption vector) for interrupt
+     * forwarding, plus the AEN controls the L1 kernel programs with
+     * SIC mode 2 and the GIB it registers with CHSC SGB.  The
+     * load/store and interruption-suppression interpretation bits
+     * make the L1 kernel's KVM enable the machinery; the zPCI
+     * instructions themselves stay intercepted and are emulated by
+     * the inner qemu, and gisa format 1 is not offered.
+     */
+    S390_FEAT_SIE_ZPCI_LSI,
+    S390_FEAT_SIE_AISI,
+    S390_FEAT_SIE_AENI,
+    S390_FEAT_SIE_AISII,
     /* TCG implements the enhanced-DAT and guarded-storage facilities
      * (large-page DAT translation, guarded-storage instructions), so
      * guests of nested KVM under TCG can use them too */

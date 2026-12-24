@@ -22,6 +22,9 @@
 #include "exec/target_page.h"
 #include "accel/tcg/cpu-loop.h"
 #include "hw/s390x/s390_flic.h"
+#include "hw/s390x/ioinst.h"
+#include "system/physmem.h"
+#include "trace.h"
 #include "hw/s390x/tod.h"
 #include "qemu/timer.h"
 #include "qemu/main-loop.h"
@@ -52,12 +55,17 @@
 #define SIE_SCB_ICPTSTATUS 0x0051
 #define SIE_SCB_IPA       0x0056
 #define SIE_SCB_IPB       0x0058
+#define SIE_SCB_ECA       0x004c
 #define SIE_SCB_TODPR     0x006c
+#define SIE_SCB_GD        0x0070  /* 32 bit: gisa designation */
 #define SIE_SCB_GPSW      0x0090  /* mask, then addr */
 #define SIE_SCB_GG14      0x00a0
 #define SIE_SCB_GG15      0x00a8
 #define SIE_SCB_GCR       0x0100
 #define SIE_SCB_GBEA      0x0180
+
+/* eca bit: adapter interruption vector (gisa) active */
+#define SIE_ECA_AIV       0x00200000
 
 /* see arch/s390/kvm/s390/s390.h */
 #define GUEST_PREFIX_SHIFT 12
@@ -73,6 +81,106 @@ static void scb_st(CPUS390XState *env, uint64_t off, uint64_t val)
 {
     address_space_stq_be(env_cpu(env)->as, env->sie_scb_addr + off, val,
                          MEMTXATTRS_UNSPECIFIED, NULL);
+}
+
+/*
+ * Deliver an adapter interruption pending in the L2 gisa straight to
+ * the L2, the way the AIV interpretive machinery does: the L1 kernel
+ * set the gisa designation (gd) and the AIV bit (eca) in the SCB, and
+ * forwarded zPCI adapter interruptions of assigned functions mark the
+ * interruption pending mask (ipm) of the gisa.  Consume the highest
+ * priority deliverable bit and load the L2 I/O new PSW, writing the
+ * interruption parameters into the L2 lowcore.  The ipm lives in the
+ * first u64 of the gisa together with the alert list address and the
+ * interruption alert mask, which the L1 kernel also updates
+ * atomically, so the whole u64 has to be swapped.
+ */
+static bool s390_sie_gisa_deliver(CPUS390XState *env)
+{
+    CPUState *cs = env_cpu(env);
+    const MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
+    uint32_t eca, gd;
+    uint64_t gisa, raw, w, *hva;
+    uint8_t ipm, iam, isc, cr6;
+    hwaddr len = 8;
+    bool delivered = false;
+    int i;
+    LowCore *lowcore;
+
+    eca = address_space_ldl_be(cs->as, env->sie_scb_addr + SIE_SCB_ECA,
+                               attrs, NULL);
+    if (!(eca & SIE_ECA_AIV)) {
+        return false;
+    }
+    gd = address_space_ldl_be(cs->as, env->sie_scb_addr + SIE_SCB_GD,
+                              attrs, NULL);
+    if (!gd) {
+        return false;
+    }
+    gisa = gd & ~0x3ULL;
+
+    if (!(env->psw.mask & PSW_MASK_IO)) {
+        return false;
+    }
+
+    hva = physical_memory_map(gisa, &len, true);
+    if (!hva) {
+        return false;
+    }
+
+    raw = qatomic_read(hva);
+    w = be64_to_cpu(raw);
+    ipm = (w >> 24) & 0xff;
+    iam = w & 0xff;
+    /*
+     * CR6 bits 24-31 hold the I/O interruption subclass masks,
+     * ISC n enabled at bit (7 - n) of that byte - the same
+     * convention the qemu flic (CR6_TO_PENDING_IO) and the L1
+     * kernel (isc_to_isc_bits) use.
+     */
+    cr6 = (env->cregs[6] >> 24) & 0xff;
+
+    if (ipm & iam) {
+        trace_s390_sie_gisa_scan(gisa, ipm, iam, cr6,
+                                 env->psw.mask & PSW_MASK_IO ? 1 : 0);
+    }
+
+    for (i = 0; i < 8; i++) {
+        isc = i;
+        if (!(ipm & iam & (0x80 >> isc))) {
+            continue;
+        }
+        if (!(cr6 & (0x80 >> isc))) {
+            continue;
+        }
+        /* take only this bit, so lower priority ISCs stay pending */
+        w &= ~((uint64_t)(0x80 >> isc) << 24);
+        if (qatomic_cmpxchg(hva, raw, cpu_to_be64(w)) != raw) {
+            /* raced with the L1 kernel: it will deliver instead */
+            break;
+        }
+        delivered = true;
+
+        lowcore = cpu_map_lowcore(env);
+        lowcore->subchannel_id = 0;
+        lowcore->subchannel_nr = 0;
+        lowcore->io_int_parm = 0;
+        lowcore->io_int_word = cpu_to_be32((isc << 27) | IO_INT_WORD_AI);
+        lowcore->io_old_psw.mask = cpu_to_be64(s390_cpu_get_psw_mask(env));
+        lowcore->io_old_psw.addr = cpu_to_be64(env->psw.addr);
+        {
+            uint64_t mask = be64_to_cpu(lowcore->io_new_psw.mask);
+            uint64_t addr = be64_to_cpu(lowcore->io_new_psw.addr);
+
+            cpu_unmap_lowcore(env, lowcore);
+            s390_cpu_set_psw(env, mask, addr);
+        }
+        trace_s390_sie_gisa_deliver(gisa, isc);
+        break;
+    }
+
+    physical_memory_unmap(hva, len, true, len);
+    return delivered;
 }
 
 /*
@@ -409,6 +517,10 @@ void HELPER(sie)(CPUS390XState *env, uint64_t scb, uint64_t insn)
             env->sie_lowcore_abs[i] = gaddr;
         }
         if (cs->exception_index < 0) {
+            /* adapter interruptions pending in the gisa go to the L2 */
+            s390_sie_gisa_deliver(env);
+        }
+        if (cs->exception_index < 0) {
             icpt = s390_sie_pending_host_int(env);
             if (icpt) {
                 if (icpt == SIE_ICPT_TICK) {
@@ -448,7 +560,17 @@ void HELPER(sie_check)(CPUS390XState *env, uint32_t ipa, uint64_t insn)
  */
 void s390_sie_maybe_exit(CPUS390XState *env)
 {
-    int icpt = s390_sie_pending_host_int(env);
+    int icpt;
+
+    /*
+     * An adapter interruption that arrived while the L2 was running
+     * is delivered straight to the L2, without exiting to L1 first.
+     */
+    if (s390_sie_gisa_deliver(env)) {
+        cpu_loop_exit(env_cpu(env));
+    }
+
+    icpt = s390_sie_pending_host_int(env);
 
     if (icpt) {
         if (icpt == SIE_ICPT_TICK) {

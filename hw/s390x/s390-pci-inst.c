@@ -24,6 +24,7 @@
 #include "hw/s390x/s390-pci-bus.h"
 #include "hw/s390x/s390-pci-kvm.h"
 #include "hw/s390x/s390-pci-vfio.h"
+#include "hw/s390x/s390-aen.h"
 #include "hw/s390x/tod.h"
 
 #include "trace.h"
@@ -761,6 +762,7 @@ int rpcit_service_call(S390CPU *cpu, uint8_t r1, uint8_t r2, uintptr_t ra)
         break;
     }
 
+    trace_s390_pci_rpcit(fh, sstart, end, pbdev->fwd_gisa);
     if (pbdev->dma_limit) {
         dma_avail = pbdev->dma_limit->avail;
     } else {
@@ -1023,6 +1025,119 @@ int pci_dereg_irqs(S390PCIBusDevice *pbdev)
     return 0;
 }
 
+/*
+ * Register adapter interruption forwarding for a function assigned to
+ * an L2 guest: the L1 kernel pins the L2 pages holding the bit vector
+ * (AIBV) and the summary bit (AISB) and passes their L1 real
+ * addresses, plus the L2 gisa designation, in the FIB.  From here on,
+ * adapter interruptions of this function go to the L2.
+ */
+static int reg_fwd_irqs(CPUS390XState *env, S390PCIBusDevice *pbdev,
+                        ZpciFib *fib)
+{
+    S390AenState *aen = s390_aen();
+    uint32_t data = ldl_be_p(&fib->data);
+
+    pbdev->fwd_isc = FIB_DATA_ISC(data);
+    pbdev->fwd_aibvo = FIB_DATA_AIBVO(data);
+    pbdev->fwd_sum = FIB_DATA_SUM(data);
+    pbdev->fwd_aisbo = FIB_DATA_AISBO(data);
+    pbdev->fwd_aibv = ldq_be_p(&fib->aibv);
+    pbdev->fwd_aisb = ldq_be_p(&fib->aisb);
+    /* the gisa designation is big endian, like every FIB field */
+    pbdev->fwd_gisa = ldl_be_p(&fib->gd) & ~0x3ULL;
+    pbdev->fwd_sbv_bit = -1;
+
+    /*
+     * The host summary bit that covers this function comes from the
+     * FIB itself: the L1 kernel registers the forwarding with
+     * FAISB + (bit / 64) * 8 as the summary address and bit & 63 as
+     * the summary offset, so the bit is (aisb - faisb) / 8 * 64 +
+     * aisbo.  A GAITE scan would not work here: the kernel fills the
+     * GAITE with the L2's summary address, while the FIB carries the
+     * host summary vector, so the two never compare equal.
+     */
+    if (aen->enabled) {
+        if (pbdev->fwd_aisb >= aen->faisb &&
+            pbdev->fwd_aisb < aen->faisb + (uint64_t)aen->faal / 8) {
+            pbdev->fwd_sbv_bit =
+                (pbdev->fwd_aisb - aen->faisb) / 8 * 64 + pbdev->fwd_aisbo;
+        }
+        /*
+         * The FIB the L1 kernel hands us carries its OWN summary
+         * vector (either the aift sbv or the L1 zpci sbv), but the
+         * guest adapter interruption table entry holds the L2's
+         * summary address - the pinned page the L2's zpci airq
+         * handler scans.  The gisa designation and the ISC likewise
+         * belong to the guest: use the GAITE's values so the
+         * forwarded interruption sets the indicators the L2 actually
+         * looks at.
+         */
+        if (pbdev->fwd_sbv_bit >= 0 &&
+            pbdev->fwd_sbv_bit < aen->faal) {
+            AddressSpace *as = env_cpu(env)->as;
+            uint64_t g = aen->gait + pbdev->fwd_sbv_bit * 16;
+            uint32_t ggisa = address_space_ldl_be(as, g,
+                                                  MEMTXATTRS_UNSPECIFIED,
+                                                  NULL);
+            uint8_t ggisc = address_space_ldub(as, g + 4,
+                                               MEMTXATTRS_UNSPECIFIED, NULL);
+            uint8_t gaisbo = address_space_ldub(as, g + 7,
+                                                MEMTXATTRS_UNSPECIFIED,
+                                                NULL);
+            uint64_t gaisb = address_space_ldq_be(as, g + 8,
+                                                  MEMTXATTRS_UNSPECIFIED,
+                                                  NULL);
+
+            trace_s390_pci_fwd_gaite(pbdev->fid, pbdev->fwd_sbv_bit,
+                                     ggisa, ggisc);
+            if (ggisa && ggisa == (uint32_t)pbdev->fwd_gisa && gaisb) {
+                /*
+                 * Cache the guest destinations from the table entry:
+                 * later registrations carry the L1 kernel's own
+                 * summary vectors and must not clobber these.
+                 */
+                pbdev->fwd_gaite_valid = true;
+                pbdev->fwd_gaite_aisb = gaisb;
+                pbdev->fwd_gaite_aisbo = gaisbo;
+                pbdev->fwd_gaite_isc = ggisc;
+                /*
+                 * The FIB that accompanies the table entry was issued
+                 * right after the entry was filled, so its bit-vector
+                 * address is the pinned L2 page; cache it with the
+                 * rest before later registrations replace it with the
+                 * L1 kernel's own vectors.
+                 */
+                pbdev->fwd_gaite_aibv = ldq_be_p(&fib->aibv);
+                pbdev->fwd_gaite_aibvo = FIB_DATA_AIBVO(data);
+            }
+        }
+    }
+    if (pbdev->fwd_gaite_valid) {
+        pbdev->fwd_isc = pbdev->fwd_gaite_isc;
+        pbdev->fwd_aisb = pbdev->fwd_gaite_aisb;
+        pbdev->fwd_aisbo = pbdev->fwd_gaite_aisbo;
+        pbdev->fwd_aibv = pbdev->fwd_gaite_aibv;
+        pbdev->fwd_aibvo = pbdev->fwd_gaite_aibvo;
+    }
+
+    pbdev->isc = pbdev->fwd_isc;
+    trace_s390_pci_fwd_reg(pbdev->fid, pbdev->fwd_gisa, pbdev->fwd_isc,
+                           pbdev->fwd_sbv_bit);
+    return 0;
+}
+
+void pci_dereg_fwd_irqs(S390PCIBusDevice *pbdev)
+{
+    trace_s390_pci_fwd_reg(pbdev->fid, 0, 0, -1);
+    pbdev->fwd_gisa = 0;
+    pbdev->fwd_aibv = 0;
+    pbdev->fwd_aisb = 0;
+    pbdev->fwd_isc = 0;
+    pbdev->fwd_sbv_bit = -1;
+    pbdev->fwd_gaite_valid = false;
+}
+
 bool s390_pci_is_translation_enabled(uint64_t g_iota)
 {
     return ((g_iota >> 11) & 0x1) != 0; /* "T" bit */
@@ -1085,6 +1200,7 @@ static int reg_ioat(CPUS390XState *env, S390PCIBusDevice *pbdev, ZpciFib fib,
         return -EINVAL;
     }
 
+    trace_s390_pci_reg_ioat(pbdev->fh, g_iota, pba, pal);
     pbdev->pba = pba;
     pbdev->pal = pal;
     pbdev->g_iota = g_iota;
@@ -1285,7 +1401,31 @@ int mpcifc_service_call(S390CPU *cpu, uint8_t r1, uint64_t fiba, uint8_t ar,
 
     switch (oc) {
     case ZPCI_MOD_FC_REG_INT:
-        if (pbdev->interp) {
+        if (fib.gd) {
+            /*
+             * The L1 kernel registers interruption forwarding for an
+             * assigned (VFIO) function: it pins the L2 pages the
+             * addresses point at, so the AIBV/AISB addresses and the
+             * gisa designation are L1 real - which is L0 absolute -
+             * addresses.  Forward adapter interruptions of this
+             * function to the L2 gisa instead of delivering them to
+             * the L1.
+             *
+             * A gisa designation on a function whose adapter
+             * interruptions are already registered replaces the
+             * registration: the L1 kernel re-registers with the gisa
+             * when a KVM guest takes the function over, first with
+             * its own vectors and then, through the AEN ioctl, with
+             * the L2's.
+             */
+            if (pbdev->summary_ind) {
+                pci_dereg_irqs(pbdev);
+            }
+            if (reg_fwd_irqs(env, pbdev, &fib)) {
+                cc = ZPCI_PCI_LS_ERR;
+                s390_set_status_code(env, r1, ZPCI_MOD_ST_RES_NOT_AVAIL);
+            }
+        } else if (pbdev->interp) {
             if (mpcifc_reg_int_interp(pbdev, &fib)) {
                 cc = ZPCI_PCI_LS_ERR;
                 s390_set_status_code(env, r1, ZPCI_MOD_ST_SEQUENCE);
@@ -1299,7 +1439,9 @@ int mpcifc_service_call(S390CPU *cpu, uint8_t r1, uint64_t fiba, uint8_t ar,
         }
         break;
     case ZPCI_MOD_FC_DEREG_INT:
-        if (pbdev->interp) {
+        if (pbdev->fwd_gisa) {
+            pci_dereg_fwd_irqs(pbdev);
+        } else if (pbdev->interp) {
             if (mpcifc_dereg_int_interp(pbdev, &fib)) {
                 cc = ZPCI_PCI_LS_ERR;
                 s390_set_status_code(env, r1, ZPCI_MOD_ST_SEQUENCE);

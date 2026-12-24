@@ -19,6 +19,7 @@
 #include "hw/s390x/ioinst.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/s390x/css.h"
+#include "hw/s390x/s390-aen.h"
 #include "trace.h"
 #include "hw/s390x/s390_flic.h"
 #include "hw/s390x/s390-virtio-ccw.h"
@@ -623,7 +624,7 @@ void css_conditional_io_interrupt(SubchDev *sch)
     }
 }
 
-int css_do_sic(S390CPU *cpu, uint8_t isc, uint16_t mode)
+int css_do_sic(S390CPU *cpu, uint8_t isc, uint16_t mode, uint64_t iiba)
 {
     CPUS390XState *env = &cpu->env;
     S390FLICState *fs = s390_get_flic();
@@ -640,6 +641,40 @@ int css_do_sic(S390CPU *cpu, uint8_t isc, uint16_t mode)
     case SIC_IRQ_MODE_ALL:
     case SIC_IRQ_MODE_SINGLE:
         break;
+    case SIC_SET_AENI_CONTROLS:
+    {
+        /*
+         * Install the adapter interruption parameter block (AIPB) the
+         * zPCI adapter event notification machinery is driven by: the
+         * host summary bit vector (FAISB) and the guest adapter
+         * interruption table (GAIT) plus the forwarding ISC and the
+         * GAIT array length.  The interruption information block is
+         * the AIPB itself; all addresses in it are guest real (which
+         * is L0 absolute when an L1 kernel programs it).
+         */
+        struct {
+            uint64_t faisb;
+            uint64_t gait;
+            uint16_t word;
+            uint32_t reserved;
+            uint16_t faal;
+        } QEMU_PACKED aipb;
+
+        if (isc != 0 || iiba & 0x7) {
+            r = -PGM_OPERAND;
+            goto out;
+        }
+        if (s390_cpu_virt_mem_read(cpu, iiba, 0, (uint8_t *)&aipb,
+                                   sizeof(aipb))) {
+            r = -PGM_OPERAND;
+            goto out;
+        }
+        s390_aen_set_controls(be64_to_cpu(aipb.faisb),
+                              be64_to_cpu(aipb.gait),
+                              be16_to_cpu(aipb.word) & 0x7,
+                              be16_to_cpu(aipb.faal));
+        return 0;
+    }
     default:
         r = -PGM_OPERAND;
         goto out;

@@ -18,6 +18,8 @@
 #include "hw/s390x/s390-pci-bus.h"
 #include "hw/s390x/s390-pci-inst.h"
 #include "hw/s390x/s390-pci-kvm.h"
+#include "hw/s390x/s390-aen.h"
+#include "hw/s390x/ioinst.h"
 #include "hw/s390x/s390-pci-vfio.h"
 #include "hw/s390x/s390-virtio-ccw.h"
 #include "hw/core/boards.h"
@@ -745,6 +747,106 @@ static bool set_ind_bit_atomic(uint64_t ind_loc, uint8_t to_be_set)
     return (actual & to_be_set) ? false : true;
 }
 
+/*
+ * Atomically set an interruption pending mask bit of a gisa: the ipm
+ * lives in byte 4 of the gisa, inside the first big-endian u64 the
+ * L1 kernel also updates atomically (next alert address, ipm, iam),
+ * so the whole u64 must be swapped here as well.
+ */
+static void s390_pci_gisa_set_ipm(AddressSpace *as, uint64_t gisa,
+                                  uint8_t gisc)
+{
+    hwaddr len = 8;
+    uint64_t *hva = physical_memory_map(gisa, &len, true);
+    uint64_t raw, w;
+
+    if (!hva) {
+        s390_pci_generate_error_event(ERR_EVENT_AIRERR, 0, 0, 0, 0);
+        return;
+    }
+    do {
+        raw = qatomic_read(hva);
+        w = be64_to_cpu(raw);
+        w |= (uint64_t)(0x80 >> gisc) << 24;
+    } while (qatomic_cmpxchg(hva, raw, cpu_to_be64(w)) != raw);
+
+    physical_memory_unmap(hva, len, true, len);
+}
+
+/*
+ * Queue the gisa on the GIB alert list, the way millicode does: the
+ * L1 kernel's alert handler swaps the list origin out and walks the
+ * chain through each gisa's next_alert word, starting the gisa timer
+ * that kicks the vcpu which then delivers the pending ipm bits.
+ * A gisa whose next_alert already points elsewhere is queued, so a
+ * gisa standing alone (next_alert equal to its own address) is not;
+ * queue it by chaining the old origin behind it and publishing it as
+ * the new origin.  The walk terminates on the NONE (0x1) sentinel the
+ * first xchg left in the origin, so chaining whatever was there
+ * keeps the protocol intact for repeated and concurrent alerts.
+ */
+static void s390_pci_gisa_alert(AddressSpace *as, uint64_t gisa,
+                                uint64_t gib)
+{
+    uint32_t self = (uint32_t)gisa;
+    uint32_t next = address_space_ldl_be(as, gisa, MEMTXATTRS_UNSPECIFIED,
+                                         NULL);
+    uint32_t old;
+
+    if (next != self) {
+        return;
+    }
+    old = address_space_ldl_be(as, gib, MEMTXATTRS_UNSPECIFIED, NULL);
+    address_space_stl_be(as, gisa, old, MEMTXATTRS_UNSPECIFIED, NULL);
+    address_space_stl_be(as, gib, self, MEMTXATTRS_UNSPECIFIED, NULL);
+}
+
+/*
+ * Forward an adapter interruption of an assigned function to the L2
+ * guest it belongs to: set the L2's bit vector and summary indicator,
+ * set the L1's summary bit, mark the interruption pending in the L2
+ * gisa, and raise the GIB alert to the L1 - an adapter interruption
+ * on the forwarding ISC, which wakes the L1 kernel so its gisa
+ * handling can run (or so it re-enters the SIE, where the gisa is
+ * scanned).
+ */
+static void s390_msi_ctrl_forward(S390PCIBusDevice *pbdev, uint32_t vec)
+{
+    S390AenState *aen = s390_aen();
+    AddressSpace *as = &address_space_memory;
+    uint64_t ind_bit = pbdev->fwd_aibvo;
+    uint32_t sum_bit = pbdev->fwd_aisbo;
+
+    trace_s390_pci_fwd_irq(pbdev->fid, vec, pbdev->fwd_gisa);
+
+    /* the L2 bit vector and summary indicator */
+    set_ind_bit_atomic(pbdev->fwd_aibv + (ind_bit + vec) / 8,
+                       0x80 >> ((ind_bit + vec) % 8));
+    if (pbdev->fwd_sum) {
+        set_ind_bit_atomic(pbdev->fwd_aisb + sum_bit / 8,
+                           0x80 >> (sum_bit % 8));
+    }
+
+    /* the L1 summary bit (aift sbv) */
+    if (aen->enabled && pbdev->fwd_sbv_bit >= 0) {
+        set_ind_bit_atomic(aen->faisb + pbdev->fwd_sbv_bit / 8,
+                           0x80 >> (pbdev->fwd_sbv_bit % 8));
+    }
+
+    /* mark it pending for the L2 */
+    s390_pci_gisa_set_ipm(as, pbdev->fwd_gisa, pbdev->fwd_isc);
+
+    /* queue the gisa on the GIB alert list so the L1's gisa timer
+     * kicks the vcpu and delivers it, as millicode does */
+    if (aen->gib) {
+        s390_pci_gisa_alert(as, pbdev->fwd_gisa, aen->gib);
+    }
+
+    /* the GIB alert: not subject to interruption suppression */
+    s390_io_interrupt(0, 0, 0, (aen->enabled ? aen->afi : pbdev->fwd_isc)
+                             << 27 | IO_INT_WORD_AI);
+}
+
 static void s390_msi_ctrl_write(void *opaque, hwaddr addr, uint64_t data,
                                 unsigned int size)
 {
@@ -758,6 +860,11 @@ static void s390_msi_ctrl_write(void *opaque, hwaddr addr, uint64_t data,
     trace_s390_pci_msi_ctrl_write(data, pbdev->idx, vec);
 
     if (pbdev->state != ZPCI_FS_ENABLED) {
+        return;
+    }
+
+    if (pbdev->fwd_gisa) {
+        s390_msi_ctrl_forward(pbdev, vec);
         return;
     }
 
@@ -1532,7 +1639,9 @@ static void s390_pcihost_reset(DeviceState *dev)
     /* Process all pending unplug requests */
     QTAILQ_FOREACH_SAFE(pbdev, &s->zpci_devs, link, next) {
         if (pbdev->unplug_requested) {
-            if (pbdev->interp && (pbdev->fh & FH_MASK_ENABLE)) {
+            if (pbdev->fwd_gisa) {
+                pci_dereg_fwd_irqs(pbdev);
+            } else if (pbdev->interp && (pbdev->fh & FH_MASK_ENABLE)) {
                 /* Interpreted devices were using interrupt forwarding */
                 s390_pci_kvm_aif_disable(pbdev);
             } else if (pbdev->summary_ind) {
@@ -1547,6 +1656,9 @@ static void s390_pcihost_reset(DeviceState *dev)
     }
 
     s390_pci_clear_pending_sei(s);
+
+    /* the AEN controls the guest programs are gone after a reset */
+    s390_aen_clear();
 
     /*
      * When resetting a PCI bridge, the assigned numbers are set to 0. So
@@ -1819,7 +1931,9 @@ static void s390_pci_device_reset_exit(Object *obj, ResetType type)
         break;
     }
 
-    if (pbdev->interp) {
+    if (pbdev->fwd_gisa) {
+        pci_dereg_fwd_irqs(pbdev);
+    } else if (pbdev->interp) {
         /* Interpreted devices were using interrupt forwarding */
         s390_pci_kvm_aif_disable(pbdev);
     } else if (pbdev->summary_ind) {

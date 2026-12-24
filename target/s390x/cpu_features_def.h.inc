@@ -135,6 +135,13 @@ DEF_FEAT(SIE_64BSCAO, "64bscao", SCLP_CONF_CHAR_EXT, 0, "SIE: 64-bit-SCAO facili
 DEF_FEAT(SIE_CMMA, "cmma", SCLP_CONF_CHAR_EXT, 1, "SIE: Collaborative-memory-management assist")
 DEF_FEAT(SIE_PFMFI, "pfmfi", SCLP_CONF_CHAR_EXT, 9, "SIE: PFMF interpretation facility")
 DEF_FEAT(SIE_IBS, "ibs", SCLP_CONF_CHAR_EXT, 10, "SIE: Interlock-and-broadcast-suppression facility")
+/* bits 16 - 23 of the block are SCCB byte 118; the kernel reads its
+ * LSB-first within the byte, so facility 118.k is block bit 16 + 7 - k */
+DEF_FEAT(SIE_ZPCI_LSI, "zpcilsi", SCLP_CONF_CHAR_EXT, 23, "SIE: zPCI L/S interp")
+DEF_FEAT(SIE_AISII, "aisii", SCLP_CONF_CHAR_EXT, 17, "SIE: adapter int-summary interp")
+DEF_FEAT(SIE_AENI, "aeni", SCLP_CONF_CHAR_EXT, 18, "SIE: adapter event-notify interp")
+DEF_FEAT(SIE_AISI, "aisi", SCLP_CONF_CHAR_EXT, 19, "SIE: adapter int-suppress interp")
+DEF_FEAT(SIE_GISAF, "gisaf", SCLP_CONF_CHAR_EXT, 20, "SIE: GISA format-1 facility")
 
 /* Features exposed via SCLP SCCB Facilities byte 134 (bit numbers relative to byte-134) */
 DEF_FEAT(DIAG_318, "diag318", SCLP_FAC134, 0, "Control program name and version codes")

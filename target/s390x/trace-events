@@ -13,3 +13,7 @@ cpu_unhalt(int cpu_index) "unhalting cpu %d"
 
 # sigp.c
 sigp_finished(uint8_t order, int cpu_index, int dst_index, int cc) "SIGP: Finished order %u on cpu %d -> cpu %d with cc=%d"
+
+# tcg/sie.c
+s390_sie_gisa_deliver(uint64_t gisa, uint8_t isc) "gisa 0x%" PRIx64 " isc %u delivered to L2"
+s390_sie_gisa_scan(uint64_t gisa, uint8_t ipm, uint8_t iam, uint8_t cr6, uint8_t io_en) "gisa 0x%" PRIx64 " ipm 0x%02x iam 0x%02x cr6 0x%02x io_en %u"

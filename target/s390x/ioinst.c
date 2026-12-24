@@ -17,6 +17,7 @@
 #include "hw/s390x/ioinst.h"
 #include "trace.h"
 #include "hw/s390x/s390-pci-bus.h"
+#include "hw/s390x/s390-aen.h"
 #include "target/s390x/kvm/pv.h"
 #include "hw/s390x/ap-bridge.h"
 
@@ -402,6 +403,7 @@ typedef struct ChscResp {
 
 #define CHSC_SCPD 0x0002
 #define CHSC_SCSC 0x0010
+#define CHSC_SGIB 0x0021
 #define CHSC_SDA  0x0031
 #define CHSC_SEI  0x000e
 
@@ -509,6 +511,18 @@ static void ioinst_handle_chsc_scsc(ChscReq *req, ChscResp *res)
     general_chars[0] = cpu_to_be32(0x03000000);
     general_chars[1] = cpu_to_be32(0x00079000);
     general_chars[3] = cpu_to_be32(0x00080000);
+    if (!kvm_enabled()) {
+        /*
+         * The TCG SIE emulation drives the gisa (guest interruption
+         * state area), so report the adapter interruption vector
+         * facility: a KVM L1 kernel then registers its GIB via CHSC
+         * SGB and forwards zPCI adapter interruptions through gisas.
+         * Bit 61 (big-endian numbering) of the first doubleword of
+         * the general characteristics - bit 2 of its second word -
+         * per the kernel's css_general_characteristics.aiv.
+         */
+        general_chars[1] |= cpu_to_be32(0x04);
+    }
 
     chsc_chars[0] = cpu_to_be32(0x40000000);
     chsc_chars[3] = cpu_to_be32(0x00040000);
@@ -671,6 +685,53 @@ static void ioinst_handle_chsc_unimplemented(ChscResp *res)
     res->param = 0;
 }
 
+/*
+ * Set GIB (guest interruption bridge): the L1 kernel registers the
+ * page holding the GIB with the channel subsystem when it brings up
+ * the adapter interruption vector (AIV) machinery.  The operation
+ * data area (request bits 160..191) carries the guest real address
+ * of the GIB; its nisc field tells which ISC the GIB alert
+ * interruptions arrive on.  There is no state the L0 must keep for
+ * the GIB beyond the nisc, so just remember it.
+ */
+static void ioinst_handle_chsc_sgib(S390CPU *cpu, ChscReq *req,
+                                    ChscResp *res, uint64_t addr,
+                                    uint8_t ar)
+{
+    uint16_t op = be32_to_cpu(req->param0) >> 16;
+    uint32_t gib;
+    uint8_t nisc = 0;
+
+    trace_ioinst("sgib");
+    if (op != 0x0001) {
+        goto out_err;
+    }
+    if (s390_is_pv()) {
+        s390_cpu_pv_mem_read(cpu, addr + 20, &gib, sizeof(gib));
+    } else if (s390_cpu_virt_mem_read(cpu, addr + 20, ar, &gib,
+                                      sizeof(gib))) {
+        goto out_err;
+    }
+    gib = be32_to_cpu(gib);
+    if (gib & 0xfff) {
+        goto out_err;
+    }
+    /* the nisc sits in bits 5..7 of byte 8 of the GIB */
+    nisc = address_space_ldub(env_cpu(&cpu->env)->as, gib + 8,
+                              MEMTXATTRS_UNSPECIFIED, NULL) & 0x7;
+    s390_aen_set_gib(gib, nisc);
+
+    res->code = cpu_to_be16(0x0001);
+    res->len = cpu_to_be16(CHSC_MIN_RESP_LEN);
+    res->param = 0;
+    return;
+
+ out_err:
+    res->code = cpu_to_be16(0x0003);
+    res->len = cpu_to_be16(CHSC_MIN_RESP_LEN);
+    res->param = 0;
+}
+
 void ioinst_handle_chsc(S390CPU *cpu, uint32_t ipb, uintptr_t ra)
 {
     ChscReq *req;
@@ -717,6 +778,9 @@ void ioinst_handle_chsc(S390CPU *cpu, uint32_t ipb, uintptr_t ra)
     switch (command) {
     case CHSC_SCSC:
         ioinst_handle_chsc_scsc(req, res);
+        break;
+    case CHSC_SGIB:
+        ioinst_handle_chsc_sgib(cpu, req, res, addr, reg);
         break;
     case CHSC_SCPD:
         ioinst_handle_chsc_scpd(req, res);

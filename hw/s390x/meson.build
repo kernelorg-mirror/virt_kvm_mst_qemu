@@ -1,6 +1,7 @@
 s390x_ss = ss.source_set()
 s390x_ss.add(files(
   'ap-bridge.c',
+  's390-aen.c',
   'ap-device.c',
   'ccw-device.c',
   'css-bridge.c',

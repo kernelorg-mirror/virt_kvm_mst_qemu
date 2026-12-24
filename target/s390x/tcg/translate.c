@@ -5019,7 +5019,9 @@ static DisasJumpType op_stpcifc(DisasContext *s, DisasOps *o)
 
 static DisasJumpType op_sic(DisasContext *s, DisasOps *o)
 {
-    gen_helper_sic(tcg_env, o->in1, o->in2);
+    TCGv_i64 iiba = get_address(s, 0, get_field(s, b2), get_field(s, d2));
+
+    gen_helper_sic(tcg_env, o->in1, o->in2, iiba);
     return DISAS_NEXT;
 }
 

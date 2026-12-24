@@ -99,6 +99,7 @@ typedef struct ZpciFib {
 } QEMU_PACKED ZpciFib;
 
 int pci_dereg_irqs(S390PCIBusDevice *pbdev);
+void pci_dereg_fwd_irqs(S390PCIBusDevice *pbdev);
 void pci_dereg_ioat(S390PCIBusDevice *pbdev);
 bool s390_pci_ioat_validate(S390PCIBusDevice *pbdev, uint64_t pba,
                              uint64_t pal, uint64_t g_iota, Error **errp);

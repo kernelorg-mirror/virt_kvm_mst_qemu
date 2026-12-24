@@ -25,6 +25,12 @@ s390_pci_sclp_nodev(const char *str, uint32_t aid) "%s no dev found aid 0x%x"
 s390_pci_iommu_xlate(uint64_t addr) "iommu trans addr 0x%" PRIx64
 s390_pci_msi_ctrl_write(uint64_t data, uint32_t idx, uint32_t vec) "write_msix data 0x%" PRIx64 " idx %d vec 0x%x"
 s390_pcihost(const char *msg) "%s"
+s390_pci_fwd_reg(uint32_t fid, uint64_t gisa, uint8_t gisc, int sbv_bit) "fid 0x%x forwarded gisa 0x%" PRIx64 " gisc %d sbv bit %d"
+s390_pci_fwd_irq(uint32_t fid, uint32_t vec, uint64_t gisa) "fid 0x%x vec 0x%x gisa 0x%" PRIx64
+
+# s390-aen.c
+s390_aen_controls(uint64_t faisb, uint64_t gait, uint8_t afi, uint16_t faal) "AEN faisb 0x%" PRIx64 " gait 0x%" PRIx64 " afi %d faal %d"
+s390_aen_sgib(uint64_t gib, uint8_t nisc) "SGB gib 0x%" PRIx64 " nisc %d"
 
 # s390-pci-inst.c
 s390_pci_irqs(const char *str, uint32_t id) "%s irqs for adapter id %d"
@@ -40,3 +46,6 @@ s390_pci_invalid(const char *cmd, uint32_t fh) "%s invalid space fh 0x%x"
 # s390-skeys.c
 s390_skeys_get_nonzero(int rc) "SKEY: Call to get_skeys unexpectedly returned %d"
 s390_skeys_set_nonzero(int rc) "SKEY: Call to set_skeys unexpectedly returned %d"
+s390_pci_reg_ioat(uint32_t fh, uint64_t iota, uint64_t pba, uint64_t pal) "fid fh 0x%x iota 0x%" PRIx64 " pba 0x%" PRIx64 " pal 0x%" PRIx64
+s390_pci_rpcit(uint32_t fh, uint64_t start, uint64_t end, uint64_t fwd) "rpcit fh 0x%x start 0x%" PRIx64 " end 0x%" PRIx64 " fwd 0x%" PRIx64
+s390_pci_fwd_gaite(uint32_t fid, int sbv_bit, uint32_t gisa, uint8_t gisc) "fid 0x%x sbv bit %d gaite gisa 0x%x gisc %u"

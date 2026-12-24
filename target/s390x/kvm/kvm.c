@@ -1319,13 +1319,16 @@ static int kvm_sic_service_call(S390CPU *cpu, struct kvm_run *run)
     CPUS390XState *env = &cpu->env;
     uint8_t r1 = (run->s390_sieic.ipa & 0x00f0) >> 4;
     uint8_t r3 = run->s390_sieic.ipa & 0x000f;
+    uint64_t iiba;
+    uint8_t ar;
     uint8_t isc;
     uint16_t mode;
     int r;
 
     mode = env->regs[r1] & 0xffff;
     isc = (env->regs[r3] >> 27) & 0x7;
-    r = css_do_sic(cpu, isc, mode);
+    iiba = get_base_disp_rsy(cpu, run, &ar);
+    r = css_do_sic(cpu, isc, mode, iiba);
     if (r) {
         kvm_s390_program_interrupt(cpu, -r);
     }

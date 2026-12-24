@@ -350,6 +350,33 @@ struct S390PCIBusDevice {
     uint16_t maxstbl;
     uint8_t sum;
     uint8_t pft;
+    /*
+     * Adapter interruption forwarding for an assigned function: the
+     * L1 kernel registered the L2's AIBV/AISB and gisa, so adapter
+     * interruptions are forwarded to the L2 instead of being
+     * delivered to the L1.
+     */
+    uint64_t fwd_gisa;      /* gisa designation, format bits stripped */
+    uint64_t fwd_aibv;      /* L0 absolute address of the L2 bit vector */
+    uint64_t fwd_aisb;      /* L0 absolute address of the L2 summary bit */
+    uint8_t fwd_isc;
+    uint8_t fwd_aibvo;
+    uint8_t fwd_aisbo;
+    uint8_t fwd_sum;
+    int32_t fwd_sbv_bit;    /* bit in the L1 summary vector, -1 if unknown */
+    /*
+     * Destinations from the guest adapter interruption table entry:
+     * the L2's summary address and ISC.  The L1 kernel hands out FIBs
+     * with its own summary vectors on re-registration, so these are
+     * cached from the registration that resolves the table entry and
+     * win over every FIB.
+     */
+    bool fwd_gaite_valid;
+    uint64_t fwd_gaite_aisb;
+    uint64_t fwd_gaite_aibv;
+    uint8_t fwd_gaite_aisbo;
+    uint8_t fwd_gaite_aibvo;
+    uint8_t fwd_gaite_isc;
     S390PCIGroup *pci_group;
     ClpRspQueryPci zpci_fn;
     S390MsixInfo msix;
